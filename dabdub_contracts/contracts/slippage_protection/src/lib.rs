@@ -332,6 +332,8 @@ impl SlippageProtectionContract {
         let deviation_bps_i128 = diff
             .checked_mul(10_000)
             .expect("overflow")
+            .checked_add(expected - 1)
+            .expect("overflow")
             .checked_div(expected)
             .expect("div by zero");
 
