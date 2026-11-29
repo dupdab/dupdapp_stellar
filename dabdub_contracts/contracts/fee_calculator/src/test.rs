@@ -222,9 +222,9 @@ fn test_fee_calculation_no_precision_loss_across_decimals() {
 #[test]
 fn test_fee_rounds_up_to_favor_platform() {
     // 100 USDC at 1.5% (150 bps) = 1.5 USDC, which must round UP to 2 USDC.
-    let (_env, client, _admin, merchant) = setup_env();
+    let (_env, client, _admin, merchant, settlement_caller) = setup_env();
 
-    let (fee, net, bps) = client.calculate_fee(&merchant, &100);
+    let (fee, net, bps) = client.calculate_fee(&settlement_caller, &merchant, &100);
     assert_eq!(bps, 150);
     assert_eq!(fee, 2);
     assert_eq!(net, 98);
@@ -233,8 +233,68 @@ fn test_fee_rounds_up_to_favor_platform() {
 #[test]
 fn test_fee_ceiling_never_rounds_fractional_cent_down() {
     // 1 USDC at 150 bps = 0.015 USDC -> rounds up to 1 (never 0).
-    let (_env, client, _admin, merchant) = setup_env();
+    let (_env, client, _admin, merchant, settlement_caller) = setup_env();
 
-    let (fee, _net, _bps) = client.calculate_fee(&merchant, &1);
+    let (fee, _net, _bps) = client.calculate_fee(&settlement_caller, &merchant, &1);
     assert_eq!(fee, 1);
+}
+
+// ── Minimum fee in stroops (issue #1509) ────────────────────────────────────
+
+#[test]
+fn test_min_fee_stroops_defaults_to_zero() {
+    let (_env, client, _admin, _merchant, _settlement_caller) = setup_env();
+    assert_eq!(client.get_min_fee_stroops(), 0);
+}
+
+#[test]
+fn test_admin_can_set_min_fee_stroops() {
+    let (_env, client, admin, _merchant, _settlement_caller) = setup_env();
+
+    client.set_min_fee_stroops(&admin, &500);
+    assert_eq!(client.get_min_fee_stroops(), 500);
+}
+
+#[test]
+#[should_panic(expected = "Not admin")]
+fn test_non_admin_cannot_set_min_fee_stroops() {
+    let (env, client, _admin, _merchant, _settlement_caller) = setup_env();
+    let random = Address::generate(&env);
+
+    client.set_min_fee_stroops(&random, &500);
+}
+
+#[test]
+fn test_fee_is_max_of_percentage_and_min_fee_stroops() {
+    let (_env, client, admin, merchant, settlement_caller) = setup_env();
+
+    // 100 at 150 bps rounds up to 2, which is below the 10-stroop minimum.
+    client.set_min_fee_stroops(&admin, &10);
+    let (fee, net, bps) = client.calculate_fee(&settlement_caller, &merchant, &100);
+    assert_eq!(bps, 150);
+    assert_eq!(fee, 10);
+    assert_eq!(net, 90);
+}
+
+#[test]
+fn test_payment_below_minimum_threshold_uses_min_fee_stroops() {
+    let (_env, client, admin, merchant, settlement_caller) = setup_env();
+
+    // A tiny payment whose percentage fee is sub-cent must still charge the
+    // configured minimum (issue #1509 acceptance criterion).
+    client.set_min_fee_stroops(&admin, &10);
+    let (fee, _net, _bps) = client.calculate_fee(&settlement_caller, &merchant, &100);
+    assert_eq!(fee, 10);
+}
+
+#[test]
+fn test_min_fee_stroops_never_exceeds_payment() {
+    let (_env, client, admin, merchant, settlement_caller) = setup_env();
+
+    // A minimum larger than the payment is capped at the payment so `net`
+    // never underflows.
+    client.set_min_fee_stroops(&admin, &1_000);
+    let (fee, net, _bps) = client.calculate_fee(&settlement_caller, &merchant, &5);
+    assert_eq!(fee, 5);
+    assert_eq!(net, 0);
 }
