@@ -80,6 +80,11 @@ pub struct PaymentEscrow {
     pub payment_id: BytesN<32>,
     pub amount: i128,
     pub released_amount: i128,
+    /// The portion of the escrow locked at dispute time. Set by `dispute()` and
+    /// used by `resolve_dispute()` so resolution never covers more than the
+    /// amount that was actually in dispute (i.e. it ignores any partial releases
+    /// that happened before the dispute was opened).
+    pub disputed_amount: i128,
     pub merchant: Address,
     pub customer: Address,
     pub status: PaymentStatus,
@@ -587,6 +592,12 @@ impl PaymentEscrowContract {
                 panic!("Amount exceeds maximum allowed payment amount");
             }
         }
+        // Enforce admin-configured cap to prevent single large deposits locking liquidity.
+        if let Some(max_amount) = env.storage().instance().get::<DataKey, i128>(&DataKey::MaxPaymentAmount) {
+            if amount > max_amount {
+                panic!("Amount exceeds maximum payment cap");
+            }
+        }
         if ttl_ledgers == 0 {
             return Err(ContractError::InvalidTtl);
         }
@@ -647,6 +658,7 @@ impl PaymentEscrowContract {
             payment_id: payment_id.clone(),
             amount,
             released_amount: 0,
+            disputed_amount: 0,
             merchant: merchant.clone(),
             customer: customer.clone(),
             status: PaymentStatus::Pending,
@@ -864,8 +876,8 @@ impl PaymentEscrowContract {
     /// Note (#1023): `release_partial` keeps a payment `Pending` until it is
     /// fully released, so a payment that already had one or more partial
     /// releases sent to the merchant can still be disputed here. This is
-    /// intentional: `resolve_dispute` only ever moves `remaining_amount()`
-    /// (`amount - released_amount`) to the winner, so a customer disputing
+    /// intentional: `resolve_dispute` only ever moves `disputed_amount`
+    /// (locked at dispute-open time) to the winner, so a customer disputing
     /// after accepting partial delivery recovers only the undelivered
     /// remainder — funds already released to the merchant are not clawed
     /// back. See `test_dispute_after_partial_release_resolves_to_customer`
@@ -905,7 +917,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "dispute"),
             EscrowStateEvent {
                 payment_id,
-                amount: Self::remaining_amount(&payment),
+                amount: payment.disputed_amount,
             },
         );
         Ok(())
