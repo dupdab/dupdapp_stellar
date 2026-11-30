@@ -1,212 +1,322 @@
 #![no_std]
+#![deny(warnings)]
 
 mod test;
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, String,
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Vec,
 };
 
-const MIN_DELAY_LEDGERS: u32 = 1;
+pub const VERSION: u32 = 1u32;
+pub const DEFAULT_MIN_DELAY_SECONDS: u64 = 86_400;
+pub const MAX_EXECUTION_WINDOW_SECONDS: u64 = 7 * 86_400;
 
-#[contracttype]
+#[contracterror]
 #[derive(Clone, Debug, PartialEq)]
-pub enum ChangeStatus {
-    Pending,
-    Applied,
-    Cancelled,
-}
-
-/// A queued admin parameter change.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct ScheduledChange {
-    pub change_id: BytesN<32>,
-    pub param: String,
-    pub value: String,
-    pub scheduled_at: u32,
-    pub execute_after: u32,
-    pub status: ChangeStatus,
+pub enum Error {
+    TimelockTooShort = 1,
+    Unauthorized = 2,
+    OperationExpired = 3,
+    ContractVersionMismatch = 4,
 }
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
-    Counter,
-    Change(BytesN<32>),
+    MinDelay,
+    Pending(BytesN<32>),
+    Executor(BytesN<32>),
+    Executed(BytesN<32>),
+    Version,
 }
 
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
-
+/// A single pending operation stored in contract state.
 #[contracttype]
-struct ChangeScheduledEvent {
-    change_id: BytesN<32>,
-    param: String,
-    value: String,
-    execute_after: u32,
+#[derive(Clone)]
+pub struct PendingAction {
+    pub action_id: BytesN<32>,
+    pub proposer: Address,
+    pub execute_after: u64,
+    pub expires_at: u64,
+    pub operations: Vec<BytesN<32>>,
+    /// Contract version at queue time — execution is rejected if this no
+    /// longer matches the current contract version (issue #1483).
+    pub contract_version: u32,
 }
 
+/// Value returned to the caller when an action or batch is queued.
 #[contracttype]
-struct ChangeAppliedEvent {
-    change_id: BytesN<32>,
-    param: String,
-    value: String,
+#[derive(Clone)]
+pub struct QueuedAction {
+    pub action_id: BytesN<32>,
+    pub execute_after: u64,
+    pub executable_at: u64,
+    pub expires_at: u64,
+    pub operations: Vec<BytesN<32>>,
 }
-
-#[contracttype]
-struct ChangeCancelledEvent {
-    change_id: BytesN<32>,
-    param: String,
-}
-
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
 
 #[contract]
 pub struct AdminTimelockContract;
 
 #[contractimpl]
 impl AdminTimelockContract {
-    pub fn __constructor(env: Env, admin: Address) {
+    pub fn __constructor(env: Env, admin: Address, min_delay: u64) {
+        assert!(min_delay >= DEFAULT_MIN_DELAY_SECONDS, "timelock too short");
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Counter, &0u64);
+        env.storage().instance().set(&DataKey::MinDelay, &min_delay);
+        env.storage().instance().set(&DataKey::Version, &VERSION);
     }
 
-    /// Queue a parameter change. Returns the change_id.
-    /// delay_ledgers must be at least 17_280 (~24 hours at 5 s/ledger).
-    pub fn schedule_change(
-        env: Env,
-        caller: Address,
-        param: String,
-        value: String,
-        delay_ledgers: u32,
-    ) -> BytesN<32> {
-        caller.require_auth();
-        Self::require_admin(&env, &caller);
-
-        if delay_ledgers < MIN_DELAY_LEDGERS {
-            panic!("delay_ledgers must be >= 17280 (24 h)");
-        }
-
-        let counter: u64 = env.storage().instance().get(&DataKey::Counter).unwrap();
-        let new_counter = counter + 1;
+    pub fn get_version(env: Env) -> u32 {
         env.storage()
             .instance()
-            .set(&DataKey::Counter, &new_counter);
+            .get(&DataKey::Version)
+            .unwrap_or(VERSION)
+    }
 
-        let mut seed = Bytes::new(&env);
-        seed.extend_from_array(&new_counter.to_be_bytes());
-        let change_id: BytesN<32> = env.crypto().sha256(&seed).into();
+    pub fn get_min_delay(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinDelay)
+            .unwrap_or(DEFAULT_MIN_DELAY_SECONDS)
+    }
 
-        let now = env.ledger().sequence();
-        let execute_after = now.saturating_add(delay_ledgers);
+    pub fn set_min_delay(env: Env, caller: Address, min_delay: u64) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        if min_delay < DEFAULT_MIN_DELAY_SECONDS {
+            return Err(Error::TimelockTooShort);
+        }
+        env.storage().instance().set(&DataKey::MinDelay, &min_delay);
+        Ok(())
+    }
 
-        let change = ScheduledChange {
-            change_id: change_id.clone(),
-            param: param.clone(),
-            value: value.clone(),
-            scheduled_at: now,
+    pub fn set_executor(env: Env, caller: Address, action_id: BytesN<32>, executor: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Executor(action_id), &executor);
+    }
+
+    pub fn get_pending_action(env: Env, action_id: BytesN<32>) -> Option<PendingAction> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Pending(action_id))
+    }
+
+    pub fn is_operation_executed(env: Env, op_id: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::Executed(op_id))
+    }
+
+    pub fn queue_action(env: Env, proposer: Address, action_id: BytesN<32>) -> QueuedAction {
+        proposer.require_auth();
+        let min_delay = Self::get_min_delay(env.clone());
+        let now = env.ledger().timestamp();
+        let execute_after = now + min_delay;
+        let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
+        let current_version = Self::get_version(env.clone());
+
+        let pending = PendingAction {
+            action_id: action_id.clone(),
+            proposer: proposer.clone(),
             execute_after,
-            status: ChangeStatus::Pending,
+            expires_at,
+            operations: Vec::new(&env),
+            contract_version: current_version,
         };
-
         env.storage()
             .persistent()
-            .set(&DataKey::Change(change_id.clone()), &change);
+            .set(&DataKey::Pending(action_id.clone()), &pending);
 
         env.events().publish(
-            ("TIMELOCK", "change_scheduled"),
-            ChangeScheduledEvent {
-                change_id: change_id.clone(),
-                param,
-                value,
-                execute_after,
-            },
+            (soroban_sdk::Symbol::new(&env, "op_queued"),),
+            (action_id.clone(), action_id.clone(), proposer, execute_after),
         );
 
-        change_id
+        QueuedAction {
+            action_id,
+            execute_after,
+            executable_at: execute_after,
+            expires_at,
+            operations: Vec::new(&env),
+        }
     }
 
-    /// Execute a queued change after the delay has elapsed.
-    pub fn apply_change(env: Env, caller: Address, change_id: BytesN<32>) {
+    pub fn queue_batch(
+        env: Env,
+        proposer: Address,
+        batch_id: BytesN<32>,
+        ops: Vec<BytesN<32>>,
+    ) -> QueuedAction {
+        proposer.require_auth();
+        let min_delay = Self::get_min_delay(env.clone());
+        let now = env.ledger().timestamp();
+        let execute_after = now + min_delay;
+        let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
+        let current_version = Self::get_version(env.clone());
+
+        let pending = PendingAction {
+            action_id: batch_id.clone(),
+            proposer: proposer.clone(),
+            execute_after,
+            expires_at,
+            operations: ops.clone(),
+            contract_version: current_version,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Pending(batch_id.clone()), &pending);
+
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "op_queued"),),
+            (batch_id.clone(), batch_id.clone(), proposer, execute_after),
+        );
+
+        QueuedAction {
+            action_id: batch_id,
+            execute_after,
+            executable_at: execute_after,
+            expires_at,
+            operations: ops,
+        }
+    }
+
+    pub fn execute_action(env: Env, caller: Address, action_id: BytesN<32>) -> Result<(), Error> {
         caller.require_auth();
-        Self::require_admin(&env, &caller);
+        let pending: PendingAction = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pending(action_id.clone()))
+            .expect("no pending action");
 
-        let mut change = Self::get_change(env.clone(), change_id.clone());
+        Self::check_caller_authorized(&env, &caller, &pending, &action_id)?;
+        Self::check_version(&env, &pending)?;
 
-        if change.status != ChangeStatus::Pending {
-            panic!("Change is not pending");
+        let now = env.ledger().timestamp();
+        if now < pending.execute_after {
+            panic!("timelock has not elapsed");
         }
-        if env.ledger().sequence() < change.execute_after {
-            panic!("Delay period has not elapsed");
+        if now > pending.expires_at {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Pending(action_id.clone()));
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "op_expired"),),
+                (action_id,),
+            );
+            return Err(Error::OperationExpired);
         }
 
-        change.status = ChangeStatus::Applied;
         env.storage()
             .persistent()
-            .set(&DataKey::Change(change_id.clone()), &change);
+            .remove(&DataKey::Pending(action_id.clone()));
+        env.storage()
+            .persistent()
+            .set(&DataKey::Executed(action_id.clone()), &true);
 
         env.events().publish(
-            ("TIMELOCK", "change_applied"),
-            ChangeAppliedEvent {
-                change_id,
-                param: change.param,
-                value: change.value,
-            },
+            (soroban_sdk::Symbol::new(&env, "op_executed"),),
+            (action_id, caller),
         );
+        Ok(())
     }
 
-    /// Cancel a queued change before it is executed.
-    pub fn cancel_change(env: Env, caller: Address, change_id: BytesN<32>) {
+    pub fn execute_batch(env: Env, caller: Address, batch_id: BytesN<32>) -> Result<(), Error> {
         caller.require_auth();
-        Self::require_admin(&env, &caller);
+        let pending: PendingAction = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pending(batch_id.clone()))
+            .expect("no pending batch");
 
-        let mut change = Self::get_change(env.clone(), change_id.clone());
+        Self::check_caller_authorized(&env, &caller, &pending, &batch_id)?;
+        Self::check_version(&env, &pending)?;
 
-        if change.status != ChangeStatus::Pending {
-            panic!("Change is not pending");
+        let now = env.ledger().timestamp();
+        if now < pending.execute_after {
+            panic!("timelock has not elapsed");
+        }
+        if now > pending.expires_at {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Pending(batch_id.clone()));
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "op_expired"),),
+                (batch_id,),
+            );
+            return Err(Error::OperationExpired);
         }
 
-        change.status = ChangeStatus::Cancelled;
         env.storage()
             .persistent()
-            .set(&DataKey::Change(change_id.clone()), &change);
+            .remove(&DataKey::Pending(batch_id.clone()));
+
+        for op in pending.operations.iter() {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Executed(op.clone()), &true);
+        }
 
         env.events().publish(
-            ("TIMELOCK", "change_cancelled"),
-            ChangeCancelledEvent {
-                change_id,
-                param: change.param,
-            },
+            (soroban_sdk::Symbol::new(&env, "op_executed"),),
+            (batch_id, caller),
         );
+        Ok(())
     }
 
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
-    pub fn get_change(env: Env, change_id: BytesN<32>) -> ScheduledChange {
+    pub fn cancel_timelock(env: Env, caller: Address, action_id: BytesN<32>) {
+        caller.require_auth();
         env.storage()
             .persistent()
-            .get(&DataKey::Change(change_id))
-            .expect("Change not found")
-    }
+            .remove(&DataKey::Pending(action_id.clone()));
 
-    pub fn get_admin(env: Env) -> Address {
-        env.storage().instance().get(&DataKey::Admin).unwrap()
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "op_cancelled"),),
+            (action_id, caller),
+        );
     }
-
-    // ------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------
 
     fn require_admin(env: &Env, caller: &Address) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        if caller != &admin {
-            panic!("Not admin");
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        if *caller != admin {
+            panic!("not admin");
         }
+    }
+
+    fn check_caller_authorized(
+        env: &Env,
+        caller: &Address,
+        pending: &PendingAction,
+        action_id: &BytesN<32>,
+    ) -> Result<(), Error> {
+        if *caller == pending.proposer {
+            return Ok(());
+        }
+        let executor: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Executor(action_id.clone()));
+        if let Some(ref exec) = executor {
+            if caller == exec {
+                return Ok(());
+            }
+        }
+        Err(Error::Unauthorized)
+    }
+
+    fn check_version(env: &Env, pending: &PendingAction) -> Result<(), Error> {
+        let current = Self::get_version(env.clone());
+        if pending.contract_version != current {
+            return Err(Error::ContractVersionMismatch);
+        }
+        Ok(())
     }
 }

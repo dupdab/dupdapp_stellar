@@ -2,7 +2,15 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Vec};
+
+#[contracttype]
+enum DataKey {
+    Role(Address),
+    SuperAdminCount,
+}
+
+// ── Role ────────────────────────────────────────────────────────────────────
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -13,12 +21,7 @@ pub enum Role {
     SuperAdmin,
 }
 
-#[contracttype]
-#[derive(Clone)]
-pub enum DataKey {
-    Role(Address),
-    SuperAdminCount,
-}
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Vec};
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -35,13 +38,16 @@ pub struct RoleRevokedEvent {
     pub revoked_by: Address,
 }
 
+/// Maximum number of roles that may be assigned to a single account.
+/// Issue #1534: cap roles per account to prevent unbounded storage growth.
+pub const MAX_ROLES_PER_ACCOUNT: u32 = 10;
+
 #[contract]
 pub struct RbacAccessContract;
 
 #[contractimpl]
 impl RbacAccessContract {
     pub fn __constructor(env: Env, super_admin: Address) {
-        // Issue #1026: Store roles in persistent() instead of instance()
         env.storage()
             .persistent()
             .set(&DataKey::Role(super_admin), &Role::SuperAdmin);
@@ -54,6 +60,16 @@ impl RbacAccessContract {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::SuperAdmin);
 
+        // Issue #1534: enforce a maximum number of roles per account.
+        let current_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoleCount(account.clone()))
+            .unwrap_or(0);
+        if current_count >= MAX_ROLES_PER_ACCOUNT {
+            panic!("too many roles");
+        }
+
         let is_new_super_admin = role == Role::SuperAdmin
             && !env
                 .storage()
@@ -63,6 +79,9 @@ impl RbacAccessContract {
         env.storage()
             .persistent()
             .set(&DataKey::Role(account.clone()), &role);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoleCount(account.clone()), &(current_count + 1));
 
         if is_new_super_admin {
             let count: u32 = env
@@ -85,13 +104,15 @@ impl RbacAccessContract {
         );
     }
 
+    /// Revoke the role of `account`. Caller must be a SuperAdmin.
+    ///
+    /// A SuperAdmin may revoke their own role (self-step-down) provided at
+    /// least one other SuperAdmin remains — the `count <= 1` guard below
+    /// prevents removing the last SuperAdmin regardless of whether the
+    /// revocation is self-directed or not (#1480).
     pub fn revoke_role(env: Env, caller: Address, account: Address) {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::SuperAdmin);
-
-        if caller == account {
-            panic!("cannot revoke own role");
-        }
 
         let key = DataKey::Role(account.clone());
         if !env.storage().persistent().has(&key) {
@@ -113,12 +134,25 @@ impl RbacAccessContract {
             if count <= 1 {
                 panic!("cannot revoke last super admin");
             }
-            env.storage()
-                .persistent()
-                .set(&DataKey::SuperAdminCount, &(count - 1));
+            env.storage().persistent().set(
+                &DataKey::SuperAdminCount,
+                &count.checked_sub(1).expect("SuperAdminCount underflow"),
+            );
         }
 
         env.storage().persistent().remove(&key);
+
+        // Issue #1534: decrement the per-account role count on revoke.
+        let current_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoleCount(account.clone()))
+            .unwrap_or(0);
+        env.storage().persistent().set(
+            &DataKey::RoleCount(account.clone()),
+            &current_count.saturating_sub(1),
+        );
+
         env.events().publish(
             ("RBAC", "role_revoked"),
             RoleRevokedEvent {
@@ -132,19 +166,16 @@ impl RbacAccessContract {
         env.storage().persistent().get(&DataKey::Role(account))
     }
 
-    /// Sensitive operation requiring minimum `OperationsAdmin`.
     pub fn execute_operations_task(env: Env, caller: Address) {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::OperationsAdmin);
     }
 
-    /// Sensitive operation requiring minimum `ComplianceAdmin`.
     pub fn execute_compliance_task(env: Env, caller: Address) {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::ComplianceAdmin);
     }
 
-    /// Sensitive operation requiring minimum `ReadOnly`.
     pub fn execute_read_task(env: Env, caller: Address) {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::ReadOnly);
@@ -159,10 +190,6 @@ impl RbacAccessContract {
         }
 
         let caller_key = DataKey::Role(caller.clone());
-        if !env.storage().persistent().has(&caller_key) {
-            panic!("caller is not an admin");
-        }
-
         env.storage()
             .persistent()
             .set(&DataKey::Role(new_admin.clone()), &Role::SuperAdmin);
@@ -179,7 +206,6 @@ impl RbacAccessContract {
     }
 
     fn require_role(env: &Env, caller: &Address, minimum_role: Role) {
-        // Issue #1026: Use persistent() instead of instance()
         let caller_role = env
             .storage()
             .persistent()
