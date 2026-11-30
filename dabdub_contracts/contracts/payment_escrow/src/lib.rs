@@ -147,6 +147,11 @@ struct EscrowStateEvent {
     amount: i128,
 }
 
+#[contracttype]
+struct EscrowClosedEvent {
+    payment_id: BytesN<32>,
+}
+
 /// Emitted when a payment transitions to Expired status (issue #1496).
 /// The backend indexer listens for this event to transition the payment
 /// to EXPIRED status without polling.
@@ -701,18 +706,22 @@ impl PaymentEscrowContract {
         payment.released_amount = payment.amount;
         payment.status = PaymentStatus::Released;
         let release_key = DataKey::Payment(payment_id.clone());
-        env.storage().persistent().set(&release_key, &payment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&release_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
 
         Self::transfer_from_contract(&env, &payment.merchant, remaining, &payment.asset_type);
+
+        env.storage().persistent().remove(&release_key);
 
         env.events().publish(
             ("ESCROW", "release"),
             EscrowStateEvent {
-                payment_id,
+                payment_id: payment_id.clone(),
                 amount: remaining,
+            },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
             },
         );
 
@@ -742,19 +751,30 @@ impl PaymentEscrowContract {
 
         Self::transfer_from_contract(&env, &payment.merchant, amount, &payment.asset_type);
         payment.released_amount += amount;
-        if payment.released_amount == payment.amount {
+        let fully_released = payment.released_amount == payment.amount;
+        if fully_released {
             payment.status = PaymentStatus::Released;
         }
         let partial_key = DataKey::Payment(payment_id.clone());
-        env.storage().persistent().set(&partial_key, &payment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&partial_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+        if fully_released {
+            env.storage().persistent().remove(&partial_key);
+        } else {
+            env.storage().persistent().set(&partial_key, &payment);
+            env.storage()
+                .persistent()
+                .extend_ttl(&partial_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+        }
 
         env.events().publish(
             ("ESCROW", "release"),
-            EscrowStateEvent { payment_id, amount },
+            EscrowStateEvent { payment_id: payment_id.clone(), amount },
         );
+        if fully_released {
+            env.events().publish(
+                ("ESCROW", "EscrowClosed"),
+                EscrowClosedEvent { payment_id: payment_id.clone() },
+            );
+        }
         Ok(())
     }
 
@@ -776,10 +796,7 @@ impl PaymentEscrowContract {
         payment.released_amount = payment.amount;
         payment.status = PaymentStatus::Expired;
         let expire_key = DataKey::Payment(payment_id.clone());
-        env.storage().persistent().set(&expire_key, &payment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&expire_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+        env.storage().persistent().remove(&expire_key);
 
         // Issue #1496: emit a PaymentExpired event so the backend indexer can
         // detect expired escrows without polling.
@@ -796,8 +813,14 @@ impl PaymentEscrowContract {
         env.events().publish(
             ("ESCROW", "expired"),
             EscrowStateEvent {
-                payment_id,
+                payment_id: payment_id.clone(),
                 amount: remaining,
+            },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
             },
         );
         Ok(())
@@ -817,18 +840,20 @@ impl PaymentEscrowContract {
         payment.released_amount = payment.amount;
         payment.status = PaymentStatus::Expired;
         let refund_key = DataKey::Payment(payment_id.clone());
-        env.storage().persistent().set(&refund_key, &payment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&refund_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
-
         Self::transfer_from_contract(&env, &payment.customer, remaining, &payment.asset_type);
+        env.storage().persistent().remove(&refund_key);
 
         env.events().publish(
             ("ESCROW", "refund"),
             EscrowStateEvent {
-                payment_id,
+                payment_id: payment_id.clone(),
                 amount: remaining,
+            },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
             },
         );
         Ok(())
@@ -907,13 +932,19 @@ impl PaymentEscrowContract {
         payment.released_amount = payment.amount;
         env.storage()
             .persistent()
-            .set(&DataKey::Payment(payment_id.clone()), &payment);
+            .remove(&DataKey::Payment(payment_id.clone()));
 
         env.events().publish(
             ("ESCROW", "dispute_auto_resolved"),
             EscrowStateEvent {
-                payment_id,
+                payment_id: payment_id.clone(),
                 amount: remaining,
+            },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
             },
         );
     }
@@ -954,12 +985,8 @@ impl PaymentEscrowContract {
         };
         payment.released_amount = payment.amount;
         let resolve_key = DataKey::Payment(payment_id.clone());
-        env.storage().persistent().set(&resolve_key, &payment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&resolve_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
-
         Self::transfer_from_contract(&env, &winner, remaining, &payment.asset_type);
+        env.storage().persistent().remove(&resolve_key);
 
         let topic = if winner == payment.merchant {
             "release"
@@ -969,8 +996,14 @@ impl PaymentEscrowContract {
         env.events().publish(
             ("ESCROW", topic),
             EscrowStateEvent {
-                payment_id,
+                payment_id: payment_id.clone(),
                 amount: remaining,
+            },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
             },
         );
         Ok(())
@@ -1016,7 +1049,7 @@ impl PaymentEscrowContract {
         payment.status = PaymentStatus::Released;
         env.storage()
             .persistent()
-            .set(&DataKey::Payment(payment_id.clone()), &payment);
+            .remove(&DataKey::Payment(payment_id.clone()));
 
         if merchant_amount > 0 {
             Self::transfer_from_contract(
@@ -1048,6 +1081,12 @@ impl PaymentEscrowContract {
                 },
             );
         }
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent {
+                payment_id: payment_id.clone(),
+            },
+        );
     }
 
     /// Allow the merchant to cancel a Pending escrow and return funds to the
@@ -1074,11 +1113,15 @@ impl PaymentEscrowContract {
         payment.status = PaymentStatus::Expired;
         env.storage()
             .persistent()
-            .set(&DataKey::Payment(payment_id.clone()), &payment);
+            .remove(&DataKey::Payment(payment_id.clone()));
 
         env.events().publish(
             ("ESCROW", "cancel"),
-            EscrowStateEvent { payment_id, amount: remaining },
+            EscrowStateEvent { payment_id: payment_id.clone(), amount: remaining },
+        );
+        env.events().publish(
+            ("ESCROW", "EscrowClosed"),
+            EscrowClosedEvent { payment_id: payment_id.clone() },
         );
     }
 
