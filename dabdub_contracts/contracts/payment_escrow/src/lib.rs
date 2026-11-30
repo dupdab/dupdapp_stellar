@@ -36,6 +36,11 @@ pub struct PaymentEscrow {
     pub payment_id: BytesN<32>,
     pub amount: i128,
     pub released_amount: i128,
+    /// The portion of the escrow locked at dispute time. Set by `dispute()` and
+    /// used by `resolve_dispute()` so resolution never covers more than the
+    /// amount that was actually in dispute (i.e. it ignores any partial releases
+    /// that happened before the dispute was opened).
+    pub disputed_amount: i128,
     pub merchant: Address,
     pub customer: Address,
     pub status: PaymentStatus,
@@ -59,6 +64,7 @@ pub enum DataKey {
     EmergencyLastDrainLedger,
     Payment(BytesN<32>),
     Version,
+    MaxPaymentAmount,
 }
 
 #[contracttype]
@@ -180,6 +186,29 @@ impl PaymentEscrowContract {
         env.storage().instance().get(&DataKey::RegistryContract)
     }
 
+    /// Set a configurable maximum single-payment amount. Admin-only.
+    ///
+    /// Prevents whale deposits from locking platform liquidity for the full
+    /// `MAX_TTL_LEDGERS` window. When set, `deposit()` will reject any `amount`
+    /// that exceeds the cap. Pass `0` to disable (no cap).
+    pub fn set_max_payment_amount(env: Env, caller: Address, max_amount: i128) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        if max_amount <= 0 {
+            panic!("Max payment amount must be > 0");
+        }
+        env.storage().instance().set(&DataKey::MaxPaymentAmount, &max_amount);
+        env.events().publish(
+            ("ESCROW", "max_payment_set"),
+            max_amount,
+        );
+    }
+
+    /// Return the current maximum payment amount cap, or `None` if unset.
+    pub fn get_max_payment_amount(env: Env) -> Option<i128> {
+        env.storage().instance().get(&DataKey::MaxPaymentAmount)
+    }
+
     pub fn deposit(
         env: Env,
         customer: Address,
@@ -193,6 +222,12 @@ impl PaymentEscrowContract {
 
         if amount <= 0 {
             panic!("Amount must be > 0");
+        }
+        // Enforce admin-configured cap to prevent single large deposits locking liquidity.
+        if let Some(max_amount) = env.storage().instance().get::<DataKey, i128>(&DataKey::MaxPaymentAmount) {
+            if amount > max_amount {
+                panic!("Amount exceeds maximum payment cap");
+            }
         }
         if ttl_ledgers == 0 {
             panic!("TTL must be > 0");
@@ -243,6 +278,7 @@ impl PaymentEscrowContract {
             payment_id: payment_id.clone(),
             amount,
             released_amount: 0,
+            disputed_amount: 0,
             merchant: merchant.clone(),
             customer: customer.clone(),
             status: PaymentStatus::Pending,
@@ -388,13 +424,13 @@ impl PaymentEscrowContract {
     /// Note (#1023): `release_partial` keeps a payment `Pending` until it is
     /// fully released, so a payment that already had one or more partial
     /// releases sent to the merchant can still be disputed here. This is
-    /// intentional: `resolve_dispute` only ever moves `remaining_amount()`
-    /// (`amount - released_amount`) to the winner, so a customer disputing
+    /// intentional: `resolve_dispute` only ever moves `disputed_amount`
+    /// (locked at dispute-open time) to the winner, so a customer disputing
     /// after accepting partial delivery recovers only the undelivered
     /// remainder — funds already released to the merchant are not clawed
     /// back. See `test_dispute_after_partial_release_resolves_to_customer`
     /// and `test_dispute_after_partial_release_resolves_to_merchant`.
-    pub fn dispute(env: Env, caller: Address, payment_id: BytesN<32>, _reason: String) {
+    pub fn dispute(env: Env, caller: Address, payment_id: BytesN<32>, reason: String) {
         caller.require_auth();
 
         let mut payment = Self::get_payment(env.clone(), payment_id.clone());
@@ -411,8 +447,11 @@ impl PaymentEscrowContract {
             panic!("Dispute window expired");
         }
 
+        // Lock in the disputed portion at open time so resolution is bounded
+        // even if other partial releases happened before this dispute.
+        payment.disputed_amount = Self::remaining_amount(&payment);
         payment.status = PaymentStatus::Disputed;
-        payment.dispute_reason = Some(_reason.clone());
+        payment.dispute_reason = Some(reason.clone());
         env.storage()
             .persistent()
             .set(&DataKey::Payment(payment_id.clone()), &payment);
@@ -421,7 +460,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "dispute"),
             EscrowStateEvent {
                 payment_id,
-                amount: Self::remaining_amount(&payment),
+                amount: payment.disputed_amount,
             },
         );
     }
@@ -438,18 +477,24 @@ impl PaymentEscrowContract {
             panic!("Invalid dispute winner");
         }
 
-        let remaining = Self::remaining_amount(&payment);
-        if remaining <= 0 {
-            panic!("Payment fully released");
+        // Use the amount locked at dispute-open time, not the current remaining
+        // balance, so resolution only covers the disputed portion.
+        let disputed = if payment.disputed_amount > 0 {
+            payment.disputed_amount
+        } else {
+            Self::remaining_amount(&payment)
+        };
+        if disputed <= 0 {
+            panic!("No disputed amount");
         }
 
-        Self::transfer_from_contract(&env, &winner, remaining, &payment.asset_type);
+        Self::transfer_from_contract(&env, &winner, disputed, &payment.asset_type);
+        payment.released_amount += disputed;
         payment.status = if winner == payment.merchant {
             PaymentStatus::Released
         } else {
             PaymentStatus::Expired
         };
-        payment.released_amount = payment.amount;
         env.storage()
             .persistent()
             .set(&DataKey::Payment(payment_id.clone()), &payment);
@@ -463,7 +508,7 @@ impl PaymentEscrowContract {
             ("ESCROW", topic),
             EscrowStateEvent {
                 payment_id,
-                amount: remaining,
+                amount: disputed,
             },
         );
     }

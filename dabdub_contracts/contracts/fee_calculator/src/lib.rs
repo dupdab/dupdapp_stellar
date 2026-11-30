@@ -52,15 +52,16 @@ impl FeeCalculatorContract {
     }
 
     pub fn set_fee_tiers(env: Env, caller: Address, tiers: Vec<FeeTier>) {
-    pub fn set_settlement_caller(env: Env, caller: Address, settlement_caller: Address) {
-        caller.require_auth();
-        Self::require_admin(&env, &caller);
-        env.storage().instance().set(&DataKey::SettlementCaller, &settlement_caller);
-    }
         caller.require_auth();
         Self::require_admin(&env, &caller);
         Self::validate_tiers(&tiers);
         env.storage().instance().set(&DataKey::FeeTiers, &tiers);
+    }
+
+    pub fn set_settlement_caller(env: Env, caller: Address, settlement_caller: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage().instance().set(&DataKey::SettlementCaller, &settlement_caller);
     }
 
     pub fn get_fee_tiers(env: Env) -> Vec<FeeTier> {
@@ -166,6 +167,9 @@ impl FeeCalculatorContract {
                 volume_usdc: 0,
             });
 
+        // Soroban contracts execute single-threaded; there are no concurrent invocations
+        // within a single ledger. The read-then-conditional-write below is therefore
+        // safe: only one call can be processing this key at any point in time.
         if current_ledger.saturating_sub(data.window_start_ledger) >= LEDGERS_PER_30_DAYS {
             data.window_start_ledger = current_ledger;
             data.volume_usdc = 0;
