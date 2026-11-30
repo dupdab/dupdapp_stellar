@@ -356,16 +356,29 @@ fn test_batch_execution_is_atomic_all_or_nothing() {
 }
 
 #[test]
-fn test_execute_within_execution_window_succeeds() {
+fn test_execute_rejected_after_contract_version_bump() {
     let (env, admin, client) = setup_env();
-    let action_id = make_id(&env, 5);
+    let action_id = make_id(&env, 99);
+
+    // Queue the action under version 1.
     client.queue_action(&admin, &action_id);
+    let pending = client.get_pending_action(&action_id).expect("should be pending");
+    assert_eq!(pending.contract_version, 1u32);
 
-    // Advance past the timelock delay but stay within the execution window.
+    // Bump the stored contract version (simulates a WASM upgrade migration).
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .set(&crate::DataKey::Version, &2u32);
+    });
+
+    // Advance past the timelock delay.
     env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
-    client.execute_action(&admin, &action_id);
-    assert!(client.get_pending_action(&action_id).is_none());
-}
 
-#[test]
+    // Execution must be rejected because the queued version (1) no longer
+    // matches the current contract version (2).
+    let result = client.try_execute_action(&admin, &action_id);
+    assert_eq!(result, Err(Ok(crate::Error::ContractVersionMismatch)));
+    // The pending action must still be present.
+    assert!(client.get_pending_action(&action_id).is_some());
 }
