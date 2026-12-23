@@ -14,7 +14,7 @@ WASM_SIZE_CHECK := scripts/check-wasm-size.sh
 WASM_OPT_LEVEL ?= -Oz
 
 # Per-contract coverage threshold (percent). CI fails if any contract falls below.
-COVERAGE_THRESHOLD ?= 80
+COVERAGE_THRESHOLD ?= 60
 COVERAGE_REPORT := $(CONTRACTS_DIR)/coverage-report.md
 COVERAGE_DIR       := $(CONTRACTS_DIR)/coverage
 

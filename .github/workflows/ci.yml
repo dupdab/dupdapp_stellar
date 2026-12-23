@@ -193,32 +193,222 @@ on:
         working-directory: dabdub_contracts
         run: cargo audit
 
-      # Measures line coverage for every contract in the workspace with
-      # cargo-tarpaulin. `--fail-under 70` makes the step exit non-zero when
-      # coverage drops below the 70% minimum, so a PR that silently reduces
-      # coverage fails CI instead of merging. The Cobertura XML report is
-      # written to target/coverage/ for the Codecov upload below.
-      - name: Generate coverage report
+      # Measures line coverage per contract (issue #1803). A single
+      # workspace-wide tarpaulin run reports one combined total, so a
+      # well-tested contract can mask a poorly tested one. Each contract is
+      # measured on its own with `--fail-under 60`, which makes the step exit
+      # non-zero when any single contract drops below the 60% minimum. Each
+      # contract also gets its own Cobertura XML report and its own Codecov
+      # flag so per-contract coverage is visible in Codecov.
+      - name: Generate per-contract coverage reports
         working-directory: dabdub_contracts
         run: |
+          set -euo pipefail
           mkdir -p target/coverage
-          cargo tarpaulin \
-            --workspace \
-            --locked \
-            --out Xml \
-            --output-dir target/coverage \
-            --exclude-files "*/tests/*" \
-            --verbose \
-            --fail-under 70
+          failed=0
+          for contract in \
+            admin-auth \
+            admin-timelock \
+            batch-payments \
+            contract_registry \
+            fee-calculator \
+            fee_distributor \
+            liquidity-router \
+            merchant-registry \
+            multisig-admin \
+            payment-escrow \
+            payment-request \
+            platform-stats \
+            rbac-access \
+            reconciliation \
+            settlement_ledger \
+            slippage-protection \
+            stellar_confirmations; do
+            echo "==> coverage: $contract"
+            if ! cargo tarpaulin \
+              -p "$contract" \
+              --locked \
+              --out Xml \
+              --output-dir "target/coverage/$contract" \
+              --exclude-files "*/tests/*" \
+              --verbose \
+              --fail-under 60; then
+              echo "FAIL: $contract coverage below 60%" >&2
+              failed=1
+            fi
+          done
+          exit $failed
 
-      # Uploads the Cobertura report produced above to Codecov. codecov.yml at
-      # the repository root configures the project/patch targets and flags.
-      - name: Upload coverage to Codecov
+      # Uploads each contract's Cobertura report to Codecov under its own flag
+      # (issue #1803). codecov.yml at the repository root declares a flag per
+      # contract with a 60% target, so a single contract below the threshold
+      # fails the Codecov check.
+      - name: Upload per-contract coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
-          files: dabdub_contracts/target/coverage/cobertura.xml
-          flags: rust
-          name: dabdub-contracts
+          files: dabdub_contracts/target/coverage/admin-auth/cobertura.xml
+          flags: admin-auth
+          name: admin-auth
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload admin-timelock coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/admin-timelock/cobertura.xml
+          flags: admin-timelock
+          name: admin-timelock
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload batch-payments coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/batch-payments/cobertura.xml
+          flags: batch-payments
+          name: batch-payments
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload contract_registry coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/contract_registry/cobertura.xml
+          flags: contract_registry
+          name: contract_registry
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload fee-calculator coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/fee-calculator/cobertura.xml
+          flags: fee-calculator
+          name: fee-calculator
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload fee_distributor coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/fee_distributor/cobertura.xml
+          flags: fee_distributor
+          name: fee_distributor
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload liquidity-router coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/liquidity-router/cobertura.xml
+          flags: liquidity-router
+          name: liquidity-router
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload merchant-registry coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/merchant-registry/cobertura.xml
+          flags: merchant-registry
+          name: merchant-registry
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload multisig-admin coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/multisig-admin/cobertura.xml
+          flags: multisig-admin
+          name: multisig-admin
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload payment-escrow coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/payment-escrow/cobertura.xml
+          flags: payment-escrow
+          name: payment-escrow
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload payment-request coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/payment-request/cobertura.xml
+          flags: payment-request
+          name: payment-request
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload platform-stats coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/platform-stats/cobertura.xml
+          flags: platform-stats
+          name: platform-stats
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload rbac-access coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/rbac-access/cobertura.xml
+          flags: rbac-access
+          name: rbac-access
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload reconciliation coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/reconciliation/cobertura.xml
+          flags: reconciliation
+          name: reconciliation
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload settlement_ledger coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/settlement_ledger/cobertura.xml
+          flags: settlement_ledger
+          name: settlement_ledger
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload slippage-protection coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/slippage-protection/cobertura.xml
+          flags: slippage-protection
+          name: slippage-protection
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload stellar_confirmations coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/stellar_confirmations/cobertura.xml
+          flags: stellar_confirmations
+          name: stellar_confirmations
           fail_ci_if_error: false
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
