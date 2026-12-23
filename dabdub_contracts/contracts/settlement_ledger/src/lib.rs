@@ -104,6 +104,17 @@ pub struct SettlementReversal {
     pub reversed_at: u64,
 }
 
+/// An append-only dispute marker. A disputed settlement stays readable and
+/// auditable, but must be excluded from reconciliation until it is resolved.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SettlementDispute {
+    pub payment_id: BytesN<32>,
+    pub reason: String,
+    pub disputed_at: u64,
+    pub resolved: bool,
+}
+
 /// One page of a merchant's settlement IDs. `next_cursor` is `None` once the
 /// merchant's history is exhausted.
 #[contracttype]
@@ -148,6 +159,8 @@ enum DataKey {
     Void(BytesN<32>),
     /// A reversal marker keyed by the original payment ID; never overwrites it.
     Reversal(BytesN<32>),
+    /// A dispute marker keyed by the payment ID; never overwrites the record.
+    Dispute(BytesN<32>),
     /// Vec<BytesN<32>> — ordered reversal IDs for a merchant.
     MerchantReversalIndex(Address),
     MerchantReversalCount(Address),
@@ -176,6 +189,13 @@ struct SettlementReversedEvent {
     payment_id: BytesN<32>,
     merchant: Address,
     amount: i128,
+    reason: String,
+}
+
+#[contracttype]
+struct SettlementDisputedEvent {
+    payment_id: BytesN<32>,
+    merchant: Address,
     reason: String,
 }
 
@@ -569,6 +589,65 @@ impl SettlementLedgerContract {
     /// Returns the void marker for a settlement, if any.
     pub fn get_void(env: Env, payment_id: BytesN<32>) -> Option<SettlementVoid> {
         env.storage().persistent().get(&DataKey::Void(payment_id))
+    }
+
+    /// Admin-only. Marks a recorded settlement as disputed without mutating or
+    /// deleting the original record. A disputed settlement is blocked from
+    /// reconciliation until it is resolved, and a `settlement_disputed` event
+    /// is emitted.
+    pub fn flag_settlement_disputed(
+        env: Env,
+        caller: Address,
+        settlement_id: BytesN<32>,
+        reason: String,
+    ) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let record = Self::load_record(&env, &settlement_id).expect("settlement not found");
+        assert!(
+            !env.storage()
+                .persistent()
+                .has(&DataKey::Dispute(settlement_id.clone())),
+            "settlement already disputed"
+        );
+
+        let dispute = SettlementDispute {
+            payment_id: settlement_id.clone(),
+            reason: reason.clone(),
+            disputed_at: env.ledger().timestamp(),
+            resolved: false,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Dispute(settlement_id.clone()), &dispute);
+
+        env.events().publish(
+            ("SETTLEMENT_LEDGER", "settlement_disputed"),
+            SettlementDisputedEvent {
+                payment_id: settlement_id,
+                merchant: record.merchant,
+                reason,
+            },
+        );
+    }
+
+    /// Returns the dispute marker for a settlement, if any.
+    pub fn get_settlement_dispute(env: Env, payment_id: BytesN<32>) -> Option<SettlementDispute> {
+        env.storage().persistent().get(&DataKey::Dispute(payment_id))
+    }
+
+    /// True while a settlement is disputed and not yet resolved. Disputed
+    /// settlements must be excluded from reconciliation.
+    pub fn is_settlement_disputed(env: Env, payment_id: BytesN<32>) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, SettlementDispute>(&DataKey::Dispute(payment_id))
+        {
+            Some(dispute) => !dispute.resolved,
+            None => false,
+        }
     }
 
     /// Records an append-only reversal (chargeback) for a merchant. The

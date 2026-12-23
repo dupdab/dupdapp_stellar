@@ -474,6 +474,37 @@ fn test_get_unknown_panics() {
     assert!(result.is_err());
 }
 
+// ── settlement dispute ────────────────────────────────────────────────────────
+
+#[test]
+fn test_flag_settlement_disputed() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    record(&client, &admin, &env, 71, &merchant, 10_000, 200);
+
+    assert!(!client.is_settlement_disputed(&pid(&env, 71)));
+
+    client.flag_settlement_disputed(&admin, &pid(&env, 71), &fiat_ref(&env, "wrong amount"));
+
+    let dispute = client.get_settlement_dispute(&pid(&env, 71)).unwrap();
+    assert_eq!(dispute.payment_id, pid(&env, 71));
+    assert_eq!(dispute.reason, fiat_ref(&env, "wrong amount"));
+    assert!(!dispute.resolved);
+    assert!(client.is_settlement_disputed(&pid(&env, 71)));
+    // The original record stays readable and unchanged.
+    assert_eq!(client.get_settlement(&pid(&env, 71)).amount, 10_000);
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn test_flag_settlement_disputed_unauthorized_caller_panics() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    let caller = Address::generate(&env);
+    record(&client, &admin, &env, 72, &merchant, 10_000, 200);
+    client.flag_settlement_disputed(&caller, &pid(&env, 72), &fiat_ref(&env, "nope"));
+}
+
 // ── settlement reversal ───────────────────────────────────────────────────────
 
 #[test]
