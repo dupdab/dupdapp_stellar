@@ -133,6 +133,8 @@ const MAX_METADATA_BYTES: u32 = 1024;
 pub enum Error {
     /// Merchant metadata exceeded {@link MAX_METADATA_BYTES} (1KB).
     MetadataTooLarge = 1,
+    /// No merchant record exists for the given address.
+    NotFound = 2,
 }
 
 /// Storage keys used by the registry.
@@ -610,23 +612,12 @@ impl MerchantRegistryContract {
     // Queries
     // ------------------------------------------------------------------
 
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
-    }
-
-    /// Return the current fee tier for a merchant.
-    pub fn get_fee_tier(env: Env, 
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
+    /// Fetch a single merchant record. Returns `Error::NotFound` if not registered.
+    pub fn get_merchant(env: Env, merchant: Address) -> Result<MerchantRecord, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Merchant(merchant))
+            .ok_or(Error::NotFound)
     }
 
     /// Ledger at which the merchant's public key was last rotated (issue #1763).
