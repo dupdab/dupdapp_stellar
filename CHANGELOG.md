@@ -29,12 +29,8 @@ Each entry records:
 ## [Unreleased]
 
 ### Added
+
 - `CHANGELOG.md` tracking contract version history (this file).
-
-## [Unreleased]
-
-### Added
-
 - _Nothing yet._
 
 ### Changed
@@ -101,4 +97,7 @@ same pull request. Follow this process:
    with the release date, and update the comparison links at the bottom.
 
 Reviewers should block a contract-changing PR that does not update this file.
+
+[Unreleased]: https://github.com/dupdab/dupdapp_stellar/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dupdab/dupdapp_stellar/releases/tag/v0.1.0
 
