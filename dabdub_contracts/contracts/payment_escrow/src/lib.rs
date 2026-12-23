@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    AlreadyDeposited = 24,
 }
 
 #[contracttype]
@@ -68,6 +69,7 @@ trait MerchantRegistry {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaymentStatus {
+    Deposited,
     Pending,
     Disputed,
     Released,
@@ -618,7 +620,14 @@ impl PaymentEscrowContract {
             .expect("Payment expiry overflow");
 
         let key = DataKey::Payment(payment_id.clone());
-        if env.storage().persistent().has(&key) {
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PaymentEscrow>(&key)
+        {
+            if existing.status == PaymentStatus::Deposited {
+                return Err(ContractError::AlreadyDeposited);
+            }
             return Err(ContractError::DuplicatePaymentId);
         }
 
@@ -661,7 +670,7 @@ impl PaymentEscrowContract {
             disputed_amount: 0,
             merchant: merchant.clone(),
             customer: customer.clone(),
-            status: PaymentStatus::Pending,
+            status: PaymentStatus::Deposited,
             expiry,
             dispute_window_end,
             dispute_resolution_deadline: 0,
@@ -889,7 +898,7 @@ impl PaymentEscrowContract {
         if payment.status == PaymentStatus::Disputed {
             return Err(ContractError::DisputeOpen);
         }
-        if payment.status != PaymentStatus::Pending {
+        if payment.status != PaymentStatus::Pending && payment.status != PaymentStatus::Deposited {
             return Err(ContractError::PaymentNotPending);
         }
         if caller != payment.customer && caller != payment.merchant {
@@ -1112,7 +1121,7 @@ impl PaymentEscrowContract {
         if caller != payment.merchant {
             panic!("Only the merchant can cancel");
         }
-        if payment.status != PaymentStatus::Pending {
+        if payment.status != PaymentStatus::Pending && payment.status != PaymentStatus::Deposited {
             panic!("Payment is not pending");
         }
 
@@ -1358,7 +1367,7 @@ impl PaymentEscrowContract {
         if payment.status == PaymentStatus::Released {
             return Err(ContractError::PaymentFullyReleased);
         }
-        if payment.status != PaymentStatus::Pending {
+        if payment.status != PaymentStatus::Pending && payment.status != PaymentStatus::Deposited {
             return Err(ContractError::PaymentNotPending);
         }
         if env.ledger().sequence() <= payment.expiry {
