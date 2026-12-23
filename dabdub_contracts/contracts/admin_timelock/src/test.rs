@@ -382,3 +382,58 @@ fn test_execute_rejected_after_contract_version_bump() {
     // The pending action must still be present.
     assert!(client.get_pending_action(&action_id).is_some());
 }
+
+#[test]
+fn test_execute_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 100);
+
+    client.queue_action(&admin, &action_id);
+    let pending = client.get_pending_action(&action_id).expect("should be pending");
+
+    // Tamper with the stored operation parameters after queueing.
+    let mut tampered = pending.clone();
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 200));
+    tampered.operations = ops;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(action_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_action(&admin, &action_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(client.get_pending_action(&action_id).is_some());
+}
+
+#[test]
+fn test_execute_batch_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let batch_id = make_id(&env, 101);
+
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 30));
+    ops.push_back(make_id(&env, 31));
+    client.queue_batch(&admin, &batch_id, &ops);
+
+    // Substitute a different operation in the stored batch.
+    let mut tampered = client.get_pending_action(&batch_id).expect("should be pending");
+    let mut swapped: Vec<BytesN<32>> = Vec::new(&env);
+    swapped.push_back(make_id(&env, 30));
+    swapped.push_back(make_id(&env, 99));
+    tampered.operations = swapped;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(batch_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_batch(&admin, &batch_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(!client.is_operation_executed(&make_id(&env, 99)));
+}
