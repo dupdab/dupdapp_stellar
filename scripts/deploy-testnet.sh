@@ -9,19 +9,6 @@ RPC_URL="${STELLAR_TESTNET_RPC_URL:-https://soroban-testnet.stellar.org}"
 NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 SOURCE_ACCOUNT="${SOROBAN_SOURCE_ACCOUNT:-deployer}"
 
-if ! command -v stellar >/dev/null 2>&1; then
-  echo "error: stellar CLI is required (install stellar-cli)" >&2
-  exit 1
-fi
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "error: cargo is required to build the contracts" >&2
-  exit 1
-fi
-if ! command -v node >/dev/null 2>&1; then
-  echo "error: node is required to write deployments/testnet.json" >&2
-  exit 1
-fi
-
 required_vars=(
   DEPLOY_ADMIN
   RBAC_SUPER_ADMIN
@@ -45,14 +32,31 @@ required_vars=(
   BATCH_PAYMENTS_MAX_AMOUNT
 )
 
-missing=0
+missing_vars=()
 for variable in "${required_vars[@]}"; do
   if [[ -z "${!variable:-}" ]]; then
-    echo "error: $variable must be set before deploying to testnet" >&2
-    missing=1
+    missing_vars+=("$variable")
   fi
 done
-if [[ "$missing" -ne 0 ]]; then
+if [[ "${#missing_vars[@]}" -ne 0 ]]; then
+  echo "error: missing required environment variables for testnet deployment:" >&2
+  for variable in "${missing_vars[@]}"; do
+    echo "  - $variable" >&2
+  done
+  echo "See .env.deploy.example for the full list of required variables." >&2
+  exit 1
+fi
+
+if ! command -v stellar >/dev/null 2>&1; then
+  echo "error: stellar CLI is required (install stellar-cli)" >&2
+  exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo is required to build the contracts" >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "error: node is required to write deployments/testnet.json" >&2
   exit 1
 fi
 
