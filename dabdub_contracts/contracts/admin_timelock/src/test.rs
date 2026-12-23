@@ -150,12 +150,38 @@ fn test_queue_action_emits_operation_queued_event() {
     let topic0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
     assert_eq!(topic0, Symbol::new(&env, "op_queued"));
 
-    let (op_id, operation, proposer, execute_after): (BytesN<32>, BytesN<32>, Address, u64) =
-        data.try_into_val(&env).unwrap();
+    let (op_id, operation, proposer, execute_after, execute_after_timestamp): (
+        BytesN<32>,
+        BytesN<32>,
+        Address,
+        u64,
+        u64,
+    ) = data.try_into_val(&env).unwrap();
     assert_eq!(op_id, action_id);
     assert_eq!(operation, action_id);
     assert_eq!(proposer, admin);
     assert_eq!(execute_after, queued.execute_after);
+    assert_eq!(execute_after_timestamp, queued.execute_after);
+}
+
+#[test]
+fn test_queue_action_event_includes_execute_after_timestamp() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 10);
+    let now = env.ledger().timestamp();
+    let ledger = env.ledger().sequence();
+
+    client.queue_action(&admin, &action_id);
+
+    let events = env.events().all();
+    let (_, _, data) = events.last().expect("expected an event to be emitted");
+    let (_, _, _, _, execute_after_timestamp): (BytesN<32>, BytesN<32>, Address, u64, u64) =
+        data.try_into_val(&env).unwrap();
+    assert_eq!(execute_after_timestamp, now + DEFAULT_MIN_DELAY_SECONDS);
+
+    let pending = client.get_pending_action(&action_id).unwrap();
+    assert_eq!(pending.queued_timestamp, now);
+    assert_eq!(pending.queued_ledger, ledger);
 }
 
 #[test]

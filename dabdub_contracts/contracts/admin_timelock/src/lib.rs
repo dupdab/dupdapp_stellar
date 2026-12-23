@@ -39,6 +39,10 @@ pub struct PendingAction {
     pub action_id: BytesN<32>,
     pub proposer: Address,
     pub execute_after: u64,
+    /// Ledger sequence at queue time (issue #1792).
+    pub queued_ledger: u32,
+    /// Unix timestamp (seconds) at queue time (issue #1792).
+    pub queued_timestamp: u64,
     pub expires_at: u64,
     pub operations: Vec<BytesN<32>>,
     /// Contract version at queue time — execution is rejected if this no
@@ -120,6 +124,7 @@ impl AdminTimelockContract {
         proposer.require_auth();
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
+        let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
@@ -131,6 +136,8 @@ impl AdminTimelockContract {
             action_id: action_id.clone(),
             proposer: proposer.clone(),
             execute_after,
+            queued_ledger,
+            queued_timestamp: now,
             expires_at,
             operations,
             contract_version: current_version,
@@ -142,7 +149,13 @@ impl AdminTimelockContract {
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
-            (action_id.clone(), action_id.clone(), proposer, execute_after),
+            (
+                action_id.clone(),
+                action_id.clone(),
+                proposer,
+                execute_after,
+                execute_after,
+            ),
         );
 
         QueuedAction {
@@ -163,6 +176,7 @@ impl AdminTimelockContract {
         proposer.require_auth();
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
+        let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
@@ -173,6 +187,8 @@ impl AdminTimelockContract {
             action_id: batch_id.clone(),
             proposer: proposer.clone(),
             execute_after,
+            queued_ledger,
+            queued_timestamp: now,
             expires_at,
             operations: ops.clone(),
             contract_version: current_version,
@@ -184,7 +200,13 @@ impl AdminTimelockContract {
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
-            (batch_id.clone(), batch_id.clone(), proposer, execute_after),
+            (
+                batch_id.clone(),
+                batch_id.clone(),
+                proposer,
+                execute_after,
+                execute_after,
+            ),
         );
 
         QueuedAction {
