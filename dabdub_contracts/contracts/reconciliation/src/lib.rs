@@ -2,9 +2,21 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, Bytes, BytesN, Env, IntoVal,
+    Symbol, Val, Vec,
+};
 
 const MAX_PROOF_DEPTH: u32 = 64;
+
+/// Errors returned by the reconciliation contract.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// A cross-contract dependency could not be reached or returned an error.
+    /// The failing contract address is carried alongside the error.
+    DependencyUnavailable = 1,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -233,6 +245,30 @@ impl ReconciliationContract {
             .persistent()
             .get(&DataKey::Batch(batch_id))?;
         Some(StoredBatch { batch_id, batch })
+    }
+
+    /// Reads the settlement record for `payment_id` from the settlement ledger
+    /// contract at `settlement_ledger`.
+    ///
+    /// The cross-contract call is made with `try_invoke_contract` so a
+    /// panicking, missing or otherwise failing settlement ledger does not take
+    /// the reconciliation contract down with it. Instead the failure is
+    /// surfaced as [`Error::DependencyUnavailable`] together with the address
+    /// of the contract that could not be reached.
+    pub fn fetch_settlement(
+        env: Env,
+        settlement_ledger: Address,
+        payment_id: BytesN<32>,
+    ) -> Result<Val, (Error, Address)> {
+        let args = soroban_sdk::vec![&env, payment_id.into_val(&env)];
+        match env.try_invoke_contract::<Val, Val>(
+            &settlement_ledger,
+            &Symbol::new(&env, "get_settlement"),
+            args,
+        ) {
+            Ok(Ok(record)) => Ok(record),
+            _ => Err((Error::DependencyUnavailable, settlement_ledger)),
+        }
     }
 
     /// Returns the ID of the most recently submitted batch, or `None` if no
