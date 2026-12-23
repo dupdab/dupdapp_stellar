@@ -102,6 +102,37 @@ fn test_record_and_get() {
     assert_eq!(r.currency, currency(&env, "NGN"));
 }
 
+// ── ledger sequence + wall-clock timestamp stored for audit ──────────────────
+
+#[test]
+fn test_record_stores_ledger_sequence_and_timestamp() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 4_242;
+        l.timestamp = 1_750_000_000;
+    });
+
+    client.record_settlement(
+        &admin,
+        &pid(&env, 6),
+        &merchant,
+        &10_000,
+        &200,
+        &9_800,
+        &1_700_000_000u64,
+        &fiat_ref(&env, "LEDGER"),
+        &currency(&env, "NGN"),
+    );
+
+    let r = client.get_settlement(&pid(&env, 6));
+    assert_eq!(r.ledger_sequence, 4_242u32);
+    assert_eq!(r.ledger_timestamp, 1_750_000_000u64);
+    // Caller-supplied timestamp is preserved alongside the ledger timestamp.
+    assert_eq!(r.timestamp, 1_700_000_000u64);
+}
+
 // ── administration ──────────────────────────────────────────────────────────
 
 #[test]

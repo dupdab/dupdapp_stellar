@@ -75,6 +75,10 @@ pub struct SettlementRecord {
     pub timestamp: u64, // Unix timestamp supplied by the caller (NestJS)
     pub fiat_ref: String, // bank / fiat-rail reference ID
     pub currency: String, // ISO 4217 currency code (e.g. "NGN")
+    /// Ledger sequence at which the settlement was recorded (ordering).
+    pub ledger_sequence: u32,
+    /// Wall-clock time of the recording ledger, Unix seconds (display).
+    pub ledger_timestamp: u64,
 }
 
 /// An append-only correction marker. The original settlement remains readable
@@ -457,6 +461,8 @@ impl SettlementLedgerContract {
         let key = DataKey::Settlement(payment_id.clone());
         assert!(!env.storage().persistent().has(&key), "settlement already recorded");
 
+        let ledger_sequence = env.ledger().sequence();
+        let ledger_timestamp = env.ledger().timestamp();
         let record = SettlementRecord {
             payment_id: payment_id.clone(),
             merchant: merchant.clone(),
@@ -467,12 +473,14 @@ impl SettlementLedgerContract {
             timestamp,
             fiat_ref: fiat_ref.clone(),
             currency,
+            ledger_sequence,
+            ledger_timestamp,
         };
 
         env.storage().persistent().set(&key, &record);
         env.storage()
             .persistent()
-            .set(&DataKey::RecordedLedger(payment_id.clone()), &env.ledger().sequence());
+            .set(&DataKey::RecordedLedger(payment_id.clone()), &ledger_sequence);
 
         // Append to one bounded page so recording a settlement never rewrites
         // the merchant's full historical index.
