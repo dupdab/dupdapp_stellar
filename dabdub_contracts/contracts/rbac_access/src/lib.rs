@@ -49,6 +49,11 @@ pub struct RoleRevokedEvent {
 /// Issue #1534: cap roles per account to prevent unbounded storage growth.
 pub const MAX_ROLES_PER_ACCOUNT: u32 = 10;
 
+/// Contract ABI version. Bumped on every WASM upgrade; consumers such as
+/// `payment_escrow` pin this value at initialization and refuse to operate
+/// once it changes (issue #1788).
+pub const VERSION: u32 = 1u32;
+
 #[contract]
 pub struct RbacAccessContract;
 
@@ -164,6 +169,11 @@ impl RbacAccessContract {
         );
 
         Ok(())
+    }
+
+    /// Current ABI version of this contract (issue #1788).
+    pub fn version(_env: Env) -> u32 {
+        VERSION
     }
 
     pub fn get_role(env: Env, account: Address) -> Option<Role> {
