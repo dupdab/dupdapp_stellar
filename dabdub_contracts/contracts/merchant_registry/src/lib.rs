@@ -33,8 +33,9 @@
 //! * `register_merchant`: 2 persistent writes (record + index slot) and
 //!   2 instance writes/reads (count). Cost is constant in the number of
 //!   merchants, because no prior entry is read or rewritten.
-//! * `merchants(page, page_size)`: reads only the `page_size` slots requested,
-//!   so cost is bounded by page size, not total merchants.
+//! * `get_merchants(offset, limit)`: reads only the `limit` slots requested
+//!   (capped at `MAX_PAGE_LIMIT`), so cost is bounded by page size, not total
+//!   merchants. `merchants(page, page_size)` is a thin wrapper over it.
 //! * Payment-path cost depends on the Escrow contract, which reads this
 //!   registry's `get_merchant`. One persistent read per payment, at the
 //!   current Stellar fee schedule. Exact fee figures should be taken from the
@@ -116,6 +117,19 @@ pub struct MerchantStatusInfo {
     pub is_kyc_verified: bool,
     /// `true` only when registered, active, and KYC verified.
     pub is_approved: bool,
+}
+
+/// Maximum number of merchants returned by a single `get_merchants` call.
+const MAX_PAGE_LIMIT: u32 = 100;
+
+/// A page of registered merchants plus the total number of merchants.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MerchantPage {
+    /// Merchant addresses in the requested window, at most `MAX_PAGE_LIMIT`.
+    pub merchants: Vec<Address>,
+    /// Total number of registered merchants in the registry.
+    pub total: u32,
 }
 
 /// Default fee rate applied to newly registered merchants: 150 bps (1.5%).
@@ -717,19 +731,30 @@ impl MerchantRegistryContract {
     /// full index is never loaded, and no per-entry persistent record read is
     /// performed — each slot already holds the merchant's address.
     pub fn merchants(env: Env, page: u32, page_size: u32) -> Vec<Address> {
-        let mut result = Vec::new(&env);
-        if page_size == 0 {
-            return result;
-        }
+        Self::get_merchants(env, page, page_size).merchants
+    }
 
+    /// Paginated listing of registered merchants with the total count.
+    ///
+    /// `offset` is the zero-based index of the first merchant to return and
+    /// `limit` is capped at `MAX_PAGE_LIMIT` (100) so a single call can never
+    /// load an unbounded set. The returned page carries `total`, the number of
+    /// registered merchants, so callers can page without a second call.
+    pub fn get_merchants(env: Env, offset: u32, limit: u32) -> MerchantPage {
         let total: u32 = env
             .storage()
             .instance()
             .get(&DataKey::MerchantCount)
             .unwrap_or(0);
 
-        let start = page.min(total);
-        let end = start.saturating_add(page_size).min(total);
+        let capped = limit.min(MAX_PAGE_LIMIT);
+        let mut merchants = Vec::new(&env);
+        if capped == 0 {
+            return MerchantPage { merchants, total };
+        }
+
+        let start = offset.min(total);
+        let end = start.saturating_add(capped).min(total);
         let mut i = start;
         while i < end {
             if let Some(addr) = env
@@ -737,26 +762,12 @@ impl MerchantRegistryContract {
                 .persistent()
                 .get::<DataKey, Address>(&DataKey::MerchantAt(i))
             {
-                result.push_back(addr);
+                merchants.push_back(addr);
             }
             i += 1;
         }
 
-        let start = page.min(total);
-        let end = start.saturating_add(page_size).min(total);
-        let mut i = start;
-        while i < end {
-            if let Some(addr) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, Address>(&DataKey::MerchantAt(i))
-            {
-                result.push_back(addr);
-            }
-            i += 1;
-        }
-
-
+        MerchantPage { merchants, total }
     }
 
     // ------------------------------------------------------------------
