@@ -395,3 +395,55 @@ fn test_reconciliation_with_max_u128_amount() {
     assert!(client.verify_settlement(&max_payment, &wrong));
     assert!(!client.verify_settlement_proof(&batch_id, &max_payment, &wrong));
 }
+
+// ---------------------------------------------------------------------------
+// Fee distribution cross-check (#1777)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_fee_distribution_check_flags_balanced_period() {
+    let (env, client, admin) = setup_env();
+
+    let check = client.check_fee_distribution(&admin, &10_000, &10_000, &0);
+    assert_eq!(check.settlement_fees, 10_000);
+    assert_eq!(check.distributed_fees, 10_000);
+    assert_eq!(check.undistributed_fees, 0);
+    assert!(check.balanced);
+}
+
+#[test]
+fn test_fee_distribution_check_flags_undistributed_fees() {
+    let (env, client, admin) = setup_env();
+
+    // Distributed fees match settlement fees, but fees remain undistributed
+    // after the reconciliation window: this must be flagged.
+    let check = client.check_fee_distribution(&admin, &10_000, &10_000, &250);
+    assert_eq!(check.undistributed_fees, 250);
+    assert!(!check.balanced);
+
+    let all_events = env.events().all();
+    let event = all_events.last().unwrap();
+    let expected_topic = ("RECONCILIATION", "fee_discrepancy").into_val(&env);
+    assert_eq!(event.1, expected_topic);
+}
+
+#[test]
+fn test_fee_distribution_check_flags_distributed_mismatch() {
+    let (env, client, admin) = setup_env();
+
+    // Distributed fees fall short of settlement fees: fee leakage.
+    let check = client.check_fee_distribution(&admin, &10_000, &9_500, &0);
+    assert_eq!(check.settlement_fees, 10_000);
+    assert_eq!(check.distributed_fees, 9_500);
+    assert!(!check.balanced);
+}
+
+#[test]
+fn test_fee_distributor_address_is_configurable() {
+    let (env, client, admin) = setup_env();
+
+    assert!(client.get_fee_distributor().is_none());
+    let distributor = Address::generate(&env);
+    client.set_fee_distributor(&admin, &distributor);
+    assert_eq!(client.get_fee_distributor().unwrap(), distributor);
+}

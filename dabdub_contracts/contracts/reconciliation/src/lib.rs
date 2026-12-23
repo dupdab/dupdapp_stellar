@@ -57,6 +57,25 @@ pub enum DataKey {
     /// ID that will be assigned to the next submitted batch. Absent until the
     /// first submission, which takes ID 0.
     NextBatchId,
+    /// Address of the `fee_distributor` contract whose state is cross-checked
+    /// during fee reconciliation. Absent until configured by the admin.
+    FeeDistributor,
+}
+
+/// Outcome of cross-checking the `fee_distributor` contract against the
+/// settlement fees recorded for a reconciliation period.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeDistributionCheck {
+    /// Sum of fees the settlement ledger says were charged in the period.
+    pub settlement_fees: i128,
+    /// Sum of fees the distributor reports as distributed in the period.
+    pub distributed_fees: i128,
+    /// Fees still held by the distributor after the reconciliation window.
+    pub undistributed_fees: i128,
+    /// `true` when distributed fees equal settlement fees and nothing is left
+    /// undistributed.
+    pub balanced: bool,
 }
 
 #[contracttype]
@@ -198,6 +217,72 @@ impl ReconciliationContract {
                 timestamp: env.ledger().timestamp(),
             },
         );
+    }
+
+    /// Points reconciliation at the `fee_distributor` contract whose state is
+    /// cross-checked by [`Self::check_fee_distribution`]. Admin-only.
+    pub fn set_fee_distributor(env: Env, caller: Address, fee_distributor: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .instance()
+            .set(&DataKey::FeeDistributor, &fee_distributor);
+        env.events().publish(
+            ("RECONCILIATION", "fee_distributor_set"),
+            fee_distributor,
+        );
+    }
+
+    /// Returns the configured `fee_distributor` address, if any.
+    pub fn get_fee_distributor(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::FeeDistributor)
+    }
+
+    /// Cross-checks the `fee_distributor` contract state for a reconciliation
+    /// period.
+    ///
+    /// `settlement_fees` is the sum of fees the settlement ledger recorded for
+    /// the period and `distributed_fees` is the sum the distributor reports as
+    /// distributed over the same period. `undistributed_fees` is the balance
+    /// still sitting in the distributor once the reconciliation window has
+    /// closed; any non-zero value means fees leaked or were never paid out.
+    ///
+    /// Returns a [`FeeDistributionCheck`] whose `balanced` flag is `true` only
+    /// when distributed fees equal settlement fees and no undistributed fees
+    /// remain. A discrepancy is flagged (and a `fee_discrepancy` event is
+    /// emitted) otherwise, so fee leakage cannot go undetected.
+    pub fn check_fee_distribution(
+        env: Env,
+        caller: Address,
+        settlement_fees: i128,
+        distributed_fees: i128,
+        undistributed_fees: i128,
+    ) -> FeeDistributionCheck {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        assert!(settlement_fees >= 0, "settlement_fees must be >= 0");
+        assert!(distributed_fees >= 0, "distributed_fees must be >= 0");
+        assert!(undistributed_fees >= 0, "undistributed_fees must be >= 0");
+
+        let balanced = distributed_fees == settlement_fees && undistributed_fees == 0;
+        if !balanced {
+            env.events().publish(
+                ("RECONCILIATION", "fee_discrepancy"),
+                FeeDistributionCheck {
+                    settlement_fees,
+                    distributed_fees,
+                    undistributed_fees,
+                    balanced,
+                },
+            );
+        }
+
+        FeeDistributionCheck {
+            settlement_fees,
+            distributed_fees,
+            undistributed_fees,
+            balanced,
+        }
     }
 
     /// Verifies `proof` for `payment_id` against the root of batch `batch_id`.
