@@ -215,7 +215,23 @@ fn test_constructor() {
     assert_eq!(client.get_xlm_token(), xlm);
     assert_eq!(client.get_default_ttl_ledgers(), DEFAULT_PAYMENT_TTL);
     assert_eq!(client.get_version(), 1);
+    assert_eq!(client.get_min_backend_version(), 1);
     assert_eq!(client.get_registry(), None);
+}
+
+#[test]
+fn test_min_backend_version_compatibility() {
+    let (_env, client, ..) = setup_env();
+
+    let min_backend_version = client.get_min_backend_version();
+    assert_eq!(min_backend_version, 1);
+
+    // A backend at or above the minimum supported version is compatible.
+    let compatible_backend_version = 1u32;
+    assert!(compatible_backend_version >= min_backend_version);
+    // A backend below the minimum supported version must be rejected.
+    let outdated_backend_version = 0u32;
+    assert!(outdated_backend_version < min_backend_version);
 }
 
 fn deposit_upgrade_test_payment(

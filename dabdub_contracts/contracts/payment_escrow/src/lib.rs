@@ -129,6 +129,9 @@ pub enum DataKey {
     LargeReleaseThreshold,
     Payment(BytesN<32>),
     Version,
+    /// Minimum backend version required to operate against this contract
+    /// (issue #1756).
+    MinBackendVersion,
     /// Per-asset-type maximum single-payment amount in stroops (issue #1498).
     MaxPaymentAmount(AssetType),
     /// Reentrancy guard flag (issue #1494). Set to `true` while a guarded
@@ -211,6 +214,9 @@ const DEFAULT_MAX_TTL_LEDGERS: u32 = 518_400;
 const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 17_280;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
+/// Minimum backend version required to operate against this contract
+/// (issue #1756). The backend refuses to start if its own version is lower.
+const MIN_BACKEND_VERSION: u32 = 1;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
 
 #[contract]
@@ -285,6 +291,9 @@ impl PaymentEscrowContract {
 
         // Initialize contract version to 1.
         env.storage().instance().set(&DataKey::Version, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinBackendVersion, &MIN_BACKEND_VERSION);
         Ok(())
     }
 
@@ -438,6 +447,16 @@ impl PaymentEscrowContract {
     /// Return the current contract version.
     pub fn get_version(env: Env) -> u32 {
         env.storage().instance().get(&DataKey::Version).unwrap_or(0)
+    }
+
+    /// Return the minimum backend version required to operate against this
+    /// contract (issue #1756). The backend queries this at startup and refuses
+    /// to start if its own version is below the returned value.
+    pub fn get_min_backend_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinBackendVersion)
+            .unwrap_or(MIN_BACKEND_VERSION)
     }
 
     /// Return the currently pending upgrade hash and its apply ledger, if any.
