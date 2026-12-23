@@ -2,12 +2,22 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, Vec,
+};
+
+#[contracterror]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    Unauthorized = 1,
+}
 
 #[contracttype]
 enum DataKey {
     Role(Address),
     SuperAdminCount,
+    RoleCount(Address),
+    Delegate(Address),
 }
 
 // ── Role ────────────────────────────────────────────────────────────────────
@@ -164,6 +174,51 @@ impl RbacAccessContract {
 
     pub fn get_role(env: Env, account: Address) -> Option<Role> {
         env.storage().persistent().get(&DataKey::Role(account))
+    }
+
+    /// Delegate `account`'s role checks to `delegate`. Caller must be `account`.
+    pub fn delegate(env: Env, account: Address, delegate: Address) {
+        account.require_auth();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Delegate(account), &delegate);
+    }
+
+    /// Remove a previously granted delegation. Caller must be `account`.
+    pub fn revoke_delegate(env: Env, account: Address) {
+        account.require_auth();
+        env.storage().persistent().remove(&DataKey::Delegate(account));
+    }
+
+    /// Check whether `account` holds at least `role`.
+    ///
+    /// Issue #1785: the check requires authorization — `account` must be the
+    /// transaction source, or an explicitly delegated address must authorize.
+    pub fn has_permission(env: Env, account: Address, role: Role) -> Result<bool, Error> {
+        Self::authorize_account(&env, &account)?;
+
+        let account_role: Option<Role> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Role(account));
+        match account_role {
+            Some(r) => Ok(Self::role_rank(r) >= Self::role_rank(role)),
+            None => Ok(false),
+        }
+    }
+
+    /// Internal helper: returns `Error::Unauthorized` when the caller is
+    /// neither the account itself nor an explicitly delegated address.
+    fn authorize_account(env: &Env, account: &Address) -> Result<(), Error> {
+        let delegate: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Delegate(account.clone()));
+        match delegate {
+            Some(delegate) => delegate.require_auth(),
+            None => account.require_auth(),
+        }
+        Ok(())
     }
 
     pub fn execute_operations_task(env: Env, caller: Address) {
