@@ -137,6 +137,9 @@ pub enum DataKey {
     /// Pending admin proposed via `propose_admin`, awaiting `accept_admin`.
     PendingAdmin,
     Merchant(Address),
+    /// Merchant's country code. Kept under its own key rather than as a field
+    /// on `MerchantRecord`, so existing persisted records keep decoding.
+    MerchantCountry(Address),
     /// Index of all registered merchant addresses, for paginated listing.
     Merchants,
     /// Number of merchants registered so far. Stored as a single scalar so
@@ -210,6 +213,13 @@ struct MerchantUpdatedEvent {
     merchant: Address,
     old_name: String,
     name: String,
+}
+
+#[contracttype]
+struct MerchantCountryUpdatedEvent {
+    merchant_id: Address,
+    old_country: String,
+    new_country: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +392,49 @@ impl MerchantRegistryContract {
                 merchant,
                 old_name,
                 name,
+            },
+        );
+    }
+
+    /// Update a registered merchant's country. Callable by admin only.
+    ///
+    /// Emits `MerchantCountryUpdated` so off-chain consumers (e.g. the backend
+    /// currency mapping) can refresh any state keyed on the merchant's country.
+    /// A merchant with no country set yet reports an empty `old_country`.
+    pub fn update_merchant_country(env: Env, caller: Address, merchant: Address, country: String) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        if country.len() == 0 {
+            panic!("Merchant country cannot be empty");
+        }
+        if Self::metadata_len(&country) > MAX_METADATA_BYTES {
+            panic!("{:?}", Error::MetadataTooLarge);
+        }
+
+        let record_key = DataKey::Merchant(merchant.clone());
+        if !env.storage().persistent().has(&record_key) {
+            panic!("Merchant not found");
+        }
+
+        let country_key = DataKey::MerchantCountry(merchant.clone());
+        let old_country: String = env
+            .storage()
+            .persistent()
+            .get(&country_key)
+            .unwrap_or(String::from_str(&env, ""));
+        if old_country == country {
+            panic!("Merchant country unchanged");
+        }
+
+        env.storage().persistent().set(&country_key, &country);
+
+        env.events().publish(
+            ("REGISTRY", "merchant_country_updated"),
+            MerchantCountryUpdatedEvent {
+                merchant_id: merchant,
+                old_country,
+                new_country: country,
             },
         );
     }
