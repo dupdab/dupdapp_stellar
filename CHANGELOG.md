@@ -39,7 +39,9 @@ Each entry records:
 
 ### Changed
 
-- _Nothing yet._
+- Integration tests now run serially (`--test-threads 1`) because they share
+  mutable testnet contract state; the approach is documented in
+  `scripts/integration-test.sh` (#1829).
 
 ### Breaking changes
 

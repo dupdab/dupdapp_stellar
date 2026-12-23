@@ -370,7 +370,7 @@ on:
           cargo test --manifest-path dabdub_contracts/Cargo.toml \
             --features testnet-integration \
             --test testnet_integration \
-            -- --nocapture
+            -- --nocapture --test-threads 1
 
       # Removes the test contracts deployed above. Runs even when deploy or the
       # integration suite failed so testnet is not left with orphan contracts.
