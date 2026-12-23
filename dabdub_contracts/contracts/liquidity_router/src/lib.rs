@@ -74,6 +74,18 @@ pub struct RouteSelected {
     pub amount_out: i128,
 }
 
+// Issue #1784: Snapshot returned by `health_check` so the backend can verify
+// the router is functional (has routes and a fresh oracle) before submitting a
+// settlement batch.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthCheckResponse {
+    pub route_count: u32,
+    pub oracle_fresh: bool,
+    pub oracle_age_seconds: u64,
+    pub max_oracle_age_seconds: u64,
+}
+
 #[soroban_sdk::contractclient(name = "AmmClient")]
 pub trait AmmInterface {
     fn get_reserves(env: Env) -> (i128, i128);
@@ -514,6 +526,25 @@ impl LiquidityRouter {
             return Err(Error::OraclePriceTooOld);
         }
         Ok(())
+    }
+
+    /// Issue #1784: Health check entry point. Returns the number of approved
+    /// routes (allowlisted pools) and whether the supplied oracle price is
+    /// fresh relative to the configured max oracle age.
+    pub fn health_check(env: Env, oracle_timestamp: u64) -> HealthCheckResponse {
+        let pools: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ApprovedPools)
+            .unwrap_or_else(|| Vec::new(&env));
+        let max_oracle_age_seconds = Self::get_max_oracle_age_seconds(env.clone());
+        let oracle_age_seconds = env.ledger().timestamp().saturating_sub(oracle_timestamp);
+        HealthCheckResponse {
+            route_count: pools.len(),
+            oracle_fresh: oracle_age_seconds <= max_oracle_age_seconds,
+            oracle_age_seconds,
+            max_oracle_age_seconds,
+        }
     }
 
     /// Issue #1516: Whether the circuit breaker for `route` is open.

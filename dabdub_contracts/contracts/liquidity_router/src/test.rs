@@ -148,6 +148,32 @@ fn test_remove_pool_not_present_is_noop() {
 }
 
 #[test]
+fn test_health_check_reports_route_count_and_oracle_freshness() {
+    let (env, client, admin) = setup();
+    let pool = env.register(MockAmm, ());
+
+    // No routes yet, oracle price is current.
+    let now = env.ledger().timestamp();
+    let empty = client.health_check(&now);
+    assert_eq!(empty.route_count, 0);
+    assert!(empty.oracle_fresh);
+    assert_eq!(empty.oracle_age_seconds, 0);
+    assert_eq!(empty.max_oracle_age_seconds, DEFAULT_MAX_ORACLE_AGE_SECONDS);
+
+    // Adding a pool increases the route count.
+    client.add_pool(&admin, &pool);
+    let with_route = client.health_check(&now);
+    assert_eq!(with_route.route_count, 1);
+    assert!(with_route.oracle_fresh);
+
+    // A stale oracle price is reported as not fresh.
+    let stale = client.health_check(&now.saturating_sub(DEFAULT_MAX_ORACLE_AGE_SECONDS + 1));
+    assert_eq!(stale.route_count, 1);
+    assert!(!stale.oracle_fresh);
+    assert_eq!(stale.oracle_age_seconds, DEFAULT_MAX_ORACLE_AGE_SECONDS + 1);
+}
+
+#[test]
 #[should_panic(expected = "pool is not approved")]
 fn test_check_and_route_panics_for_unapproved_pool() {
     let (env, client, _admin) = setup();
