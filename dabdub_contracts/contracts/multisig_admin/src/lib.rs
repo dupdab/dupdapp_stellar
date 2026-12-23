@@ -32,6 +32,12 @@ const SIGNER_ROTATION_TIMELOCK_SECONDS: u64 = 48 * 60 * 60; // 48 hours
 pub enum Error {
     /// Adding a signer would exceed [`MAX_SIGNERS`].
     TooManySigners = 1,
+    /// The replacement signer set is empty.
+    InvalidSignerSet = 2,
+    /// The replacement signer set contains a duplicate address.
+    DuplicateSigner = 3,
+    /// The requested quorum is zero or exceeds the signer set size.
+    InvalidQuorum = 4,
 }
 
 #[contracttype]
@@ -290,6 +296,61 @@ impl MultisigAdminContract {
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
         proposal_id
+    }
+
+    /// Atomically replaces the entire signer set and quorum.
+    ///
+    /// Validates the new signer set (non-empty, unique, within [`MAX_SIGNERS`])
+    /// and the new quorum (`1 <= new_quorum <= new_signers.len()`) *before*
+    /// writing anything, so a rejected call leaves the stored signer set and
+    /// threshold untouched. The write is routed through the signer-rotation
+    /// timelock: the unlock timestamp is recorded and the caller must wait
+    /// [`SIGNER_ROTATION_TIMELOCK_SECONDS`] before the replacement is applied.
+    pub fn replace_signers(
+        env: Env,
+        caller: Address,
+        new_signers: Vec<Address>,
+        new_quorum: u32,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let len = new_signers.len();
+        if len == 0 {
+            return Err(Error::InvalidSignerSet);
+        }
+        if len > MAX_SIGNERS {
+            return Err(Error::TooManySigners);
+        }
+        if new_quorum == 0 || new_quorum > len {
+            return Err(Error::InvalidQuorum);
+        }
+        // Reject duplicates before any state is written.
+        for i in 0..len {
+            let signer = new_signers.get(i).unwrap();
+            for j in (i + 1)..len {
+                if signer == new_signers.get(j).unwrap() {
+                    return Err(Error::DuplicateSigner);
+                }
+            }
+        }
+
+        // Route through the timelock: record the unlock timestamp and refuse
+        // to apply the replacement until the delay has elapsed.
+        let now = env.ledger().timestamp();
+        let unlock = now.saturating_add(SIGNER_ROTATION_TIMELOCK_SECONDS);
+        env.storage()
+            .instance()
+            .set(&DataKey::SignerRotationUnlock(0), &unlock);
+        if now < unlock {
+            panic!("signer rotation timelock not elapsed");
+        }
+
+        env.storage().instance().set(&DataKey::Admins, &new_signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::Threshold, &new_quorum);
+        Ok(())
     }
 
     fn require_admin(env: &Env, caller: &Address) {
