@@ -511,6 +511,33 @@ fn test_set_max_oracle_age_non_admin_rejected() {
     assert_eq!(res, Err(Ok(Error::NotAdmin)));
 }
 
+// Issue #1781: route selection accounts for estimated Soroban instruction cost.
+#[test]
+fn test_select_best_route_prefers_cheaper_overall_route() {
+    let (_env, client, _admin) = setup();
+
+    // SorobanAMM has a marginally better raw rate (1.0000 vs 0.9990) but its
+    // default 50 bps cost adjustment makes it worse overall:
+    //   SorobanAMM: 10_000_000 * (1 - 0.0050) = 9_950_000
+    //   ClassicDEX:  9_990_000 * (1 - 0.0000) = 9_990_000
+    let route = client.select_best_route(&10_000_000, &9_990_000);
+    assert_eq!(route, Route::StellarClassicDEX);
+
+    // With the cost adjustment removed, the better raw rate wins again.
+    client.set_route_cost_bps(&_admin, &Route::SorobanAMM, &0);
+    let route = client.select_best_route(&10_000_000, &9_990_000);
+    assert_eq!(route, Route::SorobanAMM);
+}
+
+#[test]
+fn test_score_route_applies_fee_adjustment() {
+    let (_env, client, _admin) = setup();
+    assert_eq!(client.get_route_cost_bps(&Route::SorobanAMM), 50);
+    assert_eq!(client.get_route_cost_bps(&Route::StellarClassicDEX), 0);
+    assert_eq!(client.score_route(&Route::SorobanAMM, &10_000_000), 9_950_000);
+    assert_eq!(client.score_route(&Route::StellarClassicDEX, &10_000_000), 10_000_000);
+}
+
 // Issue #1518: RouteSelected event carries route id, rate and amounts.
 #[test]
 fn test_route_selected_event_emitted() {
