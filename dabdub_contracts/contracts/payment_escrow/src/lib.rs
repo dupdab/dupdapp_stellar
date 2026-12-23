@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    TooManyDisputes = 24,
 }
 
 #[contracttype]
@@ -135,6 +136,16 @@ pub enum DataKey {
     Reentrancy,
     MaxDisputeWindowLedgers,
     MaxTtlLedgers,
+    /// Per-payer dispute rate-limit counter (issue #1822).
+    DisputeCount(Address),
+}
+
+/// Per-payer dispute rate-limit window (issue #1822).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisputeRateLimit {
+    pub count: u32,
+    pub window_start: u32,
 }
 
 #[contracttype]
@@ -211,6 +222,10 @@ const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 17_280;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
+/// Maximum disputes a single payer may open per rate-limit window (issue #1822).
+const MAX_DISPUTES_PER_WINDOW: u32 = 5;
+/// Dispute rate-limit window in ledgers (~24h at 5s per ledger, issue #1822).
+const DISPUTE_RATE_LIMIT_WINDOW_LEDGERS: u32 = 17_280;
 
 #[contract]
 pub struct PaymentEscrowContract;
@@ -899,6 +914,30 @@ impl PaymentEscrowContract {
             return Err(ContractError::DisputeWindowExpired);
         }
 
+        // Per-payer dispute rate limiting (issue #1822).
+        let now = env.ledger().sequence();
+        let limit_key = DataKey::DisputeCount(caller.clone());
+        let mut rate_limit: DisputeRateLimit = env
+            .storage()
+            .persistent()
+            .get(&limit_key)
+            .unwrap_or(DisputeRateLimit {
+                count: 0,
+                window_start: now,
+            });
+        if now.saturating_sub(rate_limit.window_start) >= DISPUTE_RATE_LIMIT_WINDOW_LEDGERS {
+            rate_limit.count = 0;
+            rate_limit.window_start = now;
+        }
+        if rate_limit.count >= MAX_DISPUTES_PER_WINDOW {
+            return Err(ContractError::TooManyDisputes);
+        }
+        rate_limit.count += 1;
+        env.storage().persistent().set(&limit_key, &rate_limit);
+        env.storage()
+            .persistent()
+            .extend_ttl(&limit_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+
         let resolution_deadline = env
             .ledger()
             .sequence()
@@ -921,6 +960,22 @@ impl PaymentEscrowContract {
             },
         );
         Ok(())
+    }
+
+    /// Resets the dispute rate-limit counter for a specific payer. Admin-only
+    /// (issue #1822).
+    pub fn reset_dispute_count(env: Env, caller: Address, payer: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller)?;
+        env.storage()
+            .persistent()
+            .remove(&DataKey::DisputeCount(payer));
+        Ok(())
+    }
+
+    /// Returns the current dispute rate-limit record for a payer, if any.
+    pub fn get_dispute_count(env: Env, payer: Address) -> Option<DisputeRateLimit> {
+        env.storage().persistent().get(&DataKey::DisputeCount(payer))
     }
 
     /// Refunds the remaining disputed balance to the customer after the admin
@@ -1268,12 +1323,6 @@ impl PaymentEscrowContract {
     // ── Private helpers ───────────────────────────────────────────────────────
 
     fn require_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        if caller != &admin {
-            return Err(ContractError::NotAdmin);
-        }
-        Ok(())
-    }
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         if caller != &admin {
             return Err(ContractError::NotAdmin);
