@@ -50,6 +50,7 @@ pub enum ContractError {
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
     PaymentUnderDispute = 24,
+    InvalidPaymentId = 25,
 }
 
 #[contracttype]
@@ -602,6 +603,11 @@ impl PaymentEscrowContract {
         Self::enter_reentrancy_guard(&env);
 
         customer.require_auth();
+
+        // Issue #1757: reject empty or all-zero payment IDs.
+        if payment_id.to_array().iter().all(|b| *b == 0) {
+            return Err(ContractError::InvalidPaymentId);
+        }
 
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
