@@ -10,6 +10,9 @@ use soroban_sdk::{
 pub const VERSION: u32 = 1u32;
 pub const DEFAULT_MIN_DELAY_SECONDS: u64 = 86_400;
 pub const MAX_EXECUTION_WINDOW_SECONDS: u64 = 7 * 86_400;
+/// TTL applied to executed-operation markers so they do not bloat storage
+/// indefinitely (issue #1789).
+pub const EXECUTED_TTL_SECONDS: u64 = 90 * 86_400;
 
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
@@ -216,7 +219,8 @@ impl AdminTimelockContract {
             .remove(&DataKey::Pending(action_id.clone()));
         env.storage()
             .persistent()
-            .set(&DataKey::Executed(action_id.clone()), &true);
+            .remove(&DataKey::Executor(action_id.clone()));
+        Self::mark_executed(&env, &action_id);
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_executed"),),
@@ -254,11 +258,12 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .remove(&DataKey::Pending(batch_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Executor(batch_id.clone()));
 
         for op in pending.operations.iter() {
-            env.storage()
-                .persistent()
-                .set(&DataKey::Executed(op.clone()), &true);
+            Self::mark_executed(&env, &op);
         }
 
         env.events().publish(
@@ -278,6 +283,16 @@ impl AdminTimelockContract {
             (soroban_sdk::Symbol::new(&env, "op_cancelled"),),
             (action_id, caller),
         );
+    }
+
+    /// Record an executed operation marker with a bounded 90-day TTL so
+    /// executed operations do not remain in storage indefinitely.
+    fn mark_executed(env: &Env, op_id: &BytesN<32>) {
+        let key = DataKey::Executed(op_id.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, EXECUTED_TTL_SECONDS, EXECUTED_TTL_SECONDS);
     }
 
     fn require_admin(env: &Env, caller: &Address) {

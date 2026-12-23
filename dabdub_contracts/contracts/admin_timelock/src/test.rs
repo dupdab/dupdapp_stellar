@@ -382,3 +382,31 @@ fn test_execute_rejected_after_contract_version_bump() {
     // The pending action must still be present.
     assert!(client.get_pending_action(&action_id).is_some());
 }
+
+#[test]
+fn test_executed_operation_storage_is_bounded() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 42);
+
+    client.queue_action(&admin, &action_id);
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+    client.execute_action(&admin, &action_id);
+
+    // Pending entry is gone and the executed marker carries a bounded TTL.
+    assert!(client.get_pending_action(&action_id).is_none());
+    assert!(client.is_operation_executed(&action_id));
+
+    env.as_contract(&client.address, || {
+        let key = crate::DataKey::Executed(action_id.clone());
+        let ttl = env.storage().persistent().get_ttl(&key);
+        assert!(ttl <= crate::EXECUTED_TTL_SECONDS);
+    });
+
+    // After the TTL elapses the marker is pruned, so storage does not grow
+    // indefinitely with executed operations.
+    env.ledger().with_mut(|li| {
+        li.timestamp += crate::EXECUTED_TTL_SECONDS + 1;
+        li.sequence_number += crate::EXECUTED_TTL_SECONDS as u32 + 1;
+    });
+    assert!(!client.is_operation_executed(&action_id));
+}
