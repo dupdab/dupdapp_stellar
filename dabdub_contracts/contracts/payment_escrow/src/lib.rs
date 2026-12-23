@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    PaymentUnderDispute = 24,
 }
 
 #[contracttype]
@@ -1337,7 +1338,7 @@ impl PaymentEscrowContract {
 
     fn require_releasable(env: &Env, payment: &PaymentEscrow) -> Result<(), ContractError> {
         if payment.status == PaymentStatus::Disputed {
-            return Err(ContractError::DisputeOpen);
+            return Err(ContractError::PaymentUnderDispute);
         }
         if payment.status == PaymentStatus::Released {
             return Err(ContractError::PaymentFullyReleased);

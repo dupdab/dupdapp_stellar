@@ -539,6 +539,24 @@ fn test_release_unauthorized() {
 }
 
 #[test]
+fn test_release_disputed_payment_rejected() {
+    let (env, client, _contract_id, admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 1);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+    client.dispute(&customer, &payment_id, &String::from_str(&env, "under dispute"));
+
+    let err = client.try_release(&admin, &payment_id).unwrap_err().unwrap();
+    assert_eq!(err, ContractError::PaymentUnderDispute);
+
+    let err = client
+        .try_release_partial(&admin, &payment_id, &100_000_000i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::PaymentUnderDispute);
+}
+
+#[test]
 fn test_release_invalid_payment_id() {
     let (env, client, _contract_id, admin, _customer, _merchant, _usdc, ..) = setup_env();
     let err = client.try_release(&admin, &make_id(&env, 99)).unwrap_err().unwrap();
