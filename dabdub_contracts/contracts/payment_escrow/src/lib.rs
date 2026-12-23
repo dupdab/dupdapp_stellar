@@ -50,6 +50,7 @@ pub enum ContractError {
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
     AlreadyDeposited = 24,
+    RecipientNotAllowed = 25,
 }
 
 #[contracttype]
@@ -139,6 +140,9 @@ pub enum DataKey {
     MaxTtlLedgers,
     /// Admin-configurable dispute resolution window in ledgers (issue #1753).
     DisputeResolutionWindowLedgers,
+    /// Admin-managed allowlist of addresses that `emergency_drain` may send
+    /// funds to (issue #1754).
+    EmergencyDrainRecipients,
 }
 
 #[contracttype]
@@ -269,6 +273,14 @@ impl PaymentEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::EmergencyTreasury, &emergency_treasury);
+        // The configured emergency treasury is the initial drain recipient
+        // (issue #1754). Further recipients are added by the admin through
+        // `set_emergency_drain_recipients`.
+        let mut drain_recipients: Vec<Address> = Vec::new(&env);
+        drain_recipients.push_back(emergency_treasury.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyDrainRecipients, &drain_recipients);
         env.storage().instance().set(
             &DataKey::EmergencyCooldownLedgers,
             &emergency_cooldown_ledgers,
@@ -351,6 +363,61 @@ impl PaymentEscrowContract {
 
     pub fn get_multisig_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::MultisigAdmin)
+    }
+
+    /// Replace the allowlist of addresses that `emergency_drain` may send
+    /// funds to (issue #1754). Admin-only, and additionally gated by the
+    /// configured multisig admin and timelock contracts: the caller must be a
+    /// multisig signer, the multisig threshold must be at least 2, and the
+    /// timelock must have queued and executed the action id derived from the
+    /// new allowlist.
+    pub fn set_emergency_drain_recipients(
+        env: Env,
+        caller: Address,
+        recipients: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller)?;
+
+        let multisig_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigAdmin)
+            .expect("Multisig admin not configured");
+        let multisig = MultisigAdminClient::new(&env, &multisig_addr);
+        let admins = multisig.get_admins();
+        if !admins.iter().any(|admin| admin == caller) {
+            panic!("Allowlist update requires multisig signer");
+        }
+        if multisig.get_threshold() < 2 {
+            panic!("Allowlist update requires 2-of-3 quorum");
+        }
+
+        let timelock_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TimelockContract)
+            .expect("Timelock contract not configured");
+        let timelock = AdminTimelockClient::new(&env, &timelock_addr);
+        let action_id = Self::drain_recipients_action_id(&env, &recipients);
+        timelock.execute_action(&caller, &action_id);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyDrainRecipients, &recipients);
+        env.events().publish(
+            ("ESCROW", "drain_recipients_updated"),
+            recipients,
+        );
+        Ok(())
+    }
+
+    /// Return the current `emergency_drain` recipient allowlist.
+    pub fn get_emergency_drain_recipients(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::EmergencyDrainRecipients)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Cancel a previously scheduled upgrade. Admin-only.
@@ -1284,6 +1351,14 @@ impl PaymentEscrowContract {
             .instance()
             .get(&DataKey::EmergencyTreasury)
             .unwrap();
+        let recipients: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::EmergencyDrainRecipients)
+            .unwrap_or_else(|| Vec::new(&env));
+        if recipients.iter().all(|allowed| allowed != treasury) {
+            return Err(ContractError::RecipientNotAllowed);
+        }
         let contract_address = env.current_contract_address();
         let usdc_client = token::Client::new(&env, &usdc_token);
         let xlm_client = token::Client::new(&env, &xlm_token);
