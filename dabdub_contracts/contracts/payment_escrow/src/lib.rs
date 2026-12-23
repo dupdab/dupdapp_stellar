@@ -137,6 +137,8 @@ pub enum DataKey {
     Reentrancy,
     MaxDisputeWindowLedgers,
     MaxTtlLedgers,
+    /// Admin-configurable dispute resolution window in ledgers (issue #1753).
+    DisputeResolutionWindowLedgers,
 }
 
 #[contracttype]
@@ -209,7 +211,9 @@ const DEFAULT_MAX_DISPUTE_WINDOW_LEDGERS: u32 = 51_840;
 // expiry and Soroban archival are separate: deposit extends storage through
 // expiry + 1 so the first refundable ledger remains accessible.
 const DEFAULT_MAX_TTL_LEDGERS: u32 = 518_400;
-const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 17_280;
+/// Default dispute resolution window: 2160 ledgers (~3 days at 5s/ledger).
+/// Admin-configurable via `set_dispute_resolution_window_ledgers` (issue #1753).
+const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 2_160;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
@@ -538,6 +542,27 @@ impl PaymentEscrowContract {
             .set(&DataKey::MaxTtlLedgers, &value);
         env.events().publish(
             ("CONFIG", "max_ttl"),
+            LimitUpdatedEvent {
+                previous,
+                new: value,
+            },
+        );
+    }
+
+    /// Update the dispute resolution window (in ledgers). Admin-only; must be > 0.
+    /// Only affects disputes opened after the change (issue #1753).
+    pub fn set_dispute_resolution_window_ledgers(env: Env, caller: Address, value: u32) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        if value == 0 {
+            panic!("Dispute resolution window must be > 0");
+        }
+        let previous = Self::get_dispute_resolution_window_ledgers(env.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeResolutionWindowLedgers, &value);
+        env.events().publish(
+            ("CONFIG", "dispute_resolution_window"),
             LimitUpdatedEvent {
                 previous,
                 new: value,
@@ -911,7 +936,7 @@ impl PaymentEscrowContract {
         let resolution_deadline = env
             .ledger()
             .sequence()
-            .checked_add(DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS)
+            .checked_add(Self::get_dispute_resolution_window_ledgers(env.clone()))
             .expect("Dispute resolution deadline overflow");
         payment.status = PaymentStatus::Disputed;
         payment.dispute_resolution_deadline = resolution_deadline;
@@ -955,6 +980,13 @@ impl PaymentEscrowContract {
             .persistent()
             .remove(&DataKey::Payment(payment_id.clone()));
 
+        env.events().publish(
+            ("ESCROW", "DeadlinePassed"),
+            DisputeDeadlinePassedEvent {
+                payment_id: payment_id.clone(),
+                deadline: payment.dispute_resolution_deadline,
+            },
+        );
         env.events().publish(
             ("ESCROW", "dispute_auto_resolved"),
             EscrowStateEvent {
@@ -1200,6 +1232,13 @@ impl PaymentEscrowContract {
             .instance()
             .get(&DataKey::MaxTtlLedgers)
             .unwrap_or(DEFAULT_MAX_TTL_LEDGERS)
+    }
+
+    pub fn get_dispute_resolution_window_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::DisputeResolutionWindowLedgers)
+            .unwrap_or(DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS)
     }
 
     pub fn emergency_drain(env: Env, caller: Address, signer_one: Address, signer_two: Address) -> Result<i128, ContractError> {
