@@ -18,6 +18,25 @@ pub enum Error {
     Unauthorized = 2,
     OperationExpired = 3,
     ContractVersionMismatch = 4,
+    /// A high-risk operation was queued without a multisig approval.
+    MultisigRequired = 5,
+}
+
+/// High-risk operation kinds that MUST carry a multisig approval before they
+/// can be queued (issue #1825). A single admin key must not be able to bypass
+/// the multisig by going through the timelock alone.
+pub const HIGH_RISK_UPGRADE: u32 = 1;
+pub const HIGH_RISK_DRAIN: u32 = 2;
+pub const HIGH_RISK_SET_REGISTRY: u32 = 3;
+pub const HIGH_RISK_SIGNER_CHANGE: u32 = 4;
+
+/// Returns true when `op_kind` is one of the high-risk operations that require
+/// a multisig signature to queue.
+pub fn is_high_risk(op_kind: u32) -> bool {
+    matches!(
+        op_kind,
+        HIGH_RISK_UPGRADE | HIGH_RISK_DRAIN | HIGH_RISK_SET_REGISTRY | HIGH_RISK_SIGNER_CHANGE
+    )
 }
 
 #[contracttype]
@@ -29,6 +48,8 @@ pub enum DataKey {
     Executor(BytesN<32>),
     Executed(BytesN<32>),
     Version,
+    /// Multisig attestation recorded for a queued high-risk operation.
+    MultisigApproval(BytesN<32>),
 }
 
 /// A single pending operation stored in contract state.
@@ -112,8 +133,43 @@ impl AdminTimelockContract {
             .has(&DataKey::Executed(op_id))
     }
 
-    pub fn queue_action(env: Env, proposer: Address, action_id: BytesN<32>) -> QueuedAction {
+    /// Records a multisig approval for `action_id`. Only the configured admin
+    /// may attest, and the attestation is consumed when the action is queued.
+    pub fn approve_multisig(
+        env: Env,
+        caller: Address,
+        action_id: BytesN<32>,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .persistent()
+            .set(&DataKey::MultisigApproval(action_id), &true);
+        Ok(())
+    }
+
+    pub fn has_multisig_approval(env: Env, action_id: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::MultisigApproval(action_id))
+    }
+
+    /// Queues a single operation. `op_kind` identifies the operation class;
+    /// high-risk kinds (upgrade, drain, set_registry, signer changes) require a
+    /// prior multisig approval or the call fails with [`Error::MultisigRequired`].
+    pub fn queue_action(
+        env: Env,
+        proposer: Address,
+        action_id: BytesN<32>,
+        op_kind: u32,
+    ) -> Result<QueuedAction, Error> {
         proposer.require_auth();
+        if is_high_risk(op_kind) && !Self::has_multisig_approval(env.clone(), action_id.clone()) {
+            return Err(Error::MultisigRequired);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultisigApproval(action_id.clone()));
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
         let execute_after = now + min_delay;
