@@ -179,6 +179,14 @@ jobs:
             echo "stellar_confirmations_id=$stellar_confirmations_id"
           } > deployed-contracts.env
 
+      - name: Verify contract initialization state
+        run: |
+          set -euo pipefail
+          DEPLOYED_CONTRACTS_ENV=deployed-contracts.env \
+            STELLAR_NETWORK=testnet \
+            STELLAR_SOURCE=deployer \
+            bash scripts/verify-deployment.sh
+
       - name: Upload deployed contract IDs
         uses: actions/upload-artifact@v4
         with:
