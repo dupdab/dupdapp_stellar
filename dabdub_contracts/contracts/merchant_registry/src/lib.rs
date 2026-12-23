@@ -55,9 +55,14 @@ mod test;
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String, Vec};
 
 /// Lifecycle states for a registered merchant.
+///
+/// `NotFound` is returned by `is_approved` for addresses that have no merchant
+/// record, so callers can tell an unregistered merchant apart from a
+/// registered-but-suspended one.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum MerchantStatus {
+    NotFound,
     Active,
     Suspended,
     Terminated,
@@ -87,18 +92,16 @@ pub struct MerchantRecord {
 
 /// Rich merchant status query result.
 ///
-/// Unlike the boolean conveniences (`is_approved`, `is_merchant_active`,
-/// `is_kyc_verified`), which collapse "unregistered" and "registered but not
-/// meeting the condition" into the same `false`, this struct lets callers
-/// distinguish the exact reason a merchant is not usable.
+/// Unlike the boolean conveniences (`is_merchant_active`, `is_kyc_verified`),
+/// which collapse "unregistered" and "registered but not meeting the
+/// condition" into the same `false`, this struct lets callers distinguish the
+/// exact reason a merchant is not usable.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MerchantStatusInfo {
     /// `true` if a merchant record exists for the queried address.
     pub registered: bool,
-    /// Lifecycle state. For unregistered merchants this is left as `Active` as a
-    /// placeholder value because Soroban contract serialization does not support
-    /// nested `Option<T>` in a `#[contracttype]` payload.
+    /// Lifecycle state. For unregistered merchants this is `NotFound`.
     pub status: MerchantStatus,
     /// `true` only when registered and `status == Active`.
     pub is_active: bool,
@@ -610,7 +613,7 @@ impl MerchantRegistryContract {
             }
             None => MerchantStatusInfo {
                 registered: false,
-                status: MerchantStatus::Active,
+                status: MerchantStatus::NotFound,
                 is_active: false,
                 is_suspended: false,
                 is_terminated: false,
@@ -640,9 +643,23 @@ impl MerchantRegistryContract {
         Self::get_merchant_status(env, merchant).is_kyc_verified
     }
 
-    /// Convenience query for approval status.
-    pub fn is_approved(env: Env, merchant: Address) -> bool {
-        Self::get_merchant_status(env, merchant).is_approved
+    /// Approval status of a merchant, distinguishing unregistered merchants
+    /// (`MerchantStatus::NotFound`) from registered ones (`Active`,
+    /// `Suspended`, `Terminated`).
+    ///
+    /// A merchant is approved only when it is registered, `Active`, and KYC
+    /// verified; in that case this returns `MerchantStatus::Active`. Any other
+    /// registered state returns the merchant's own status, and an address with
+    /// no record returns `MerchantStatus::NotFound`.
+    pub fn is_approved(env: Env, merchant: Address) -> MerchantStatus {
+        let info = Self::get_merchant_status(env, merchant);
+        if !info.registered {
+            return MerchantStatus::NotFound;
+        }
+        if info.is_approved {
+            return MerchantStatus::Active;
+        }
+        info.status
     }
 
     /// Return the total number of registered merchants.

@@ -63,7 +63,18 @@ pub enum AssetType {
 #[contractclient(name = "MerchantRegistryClient")]
 #[allow(dead_code)]
 trait MerchantRegistry {
-    fn is_approved(env: Env, merchant: Address) -> bool;
+    fn is_approved(env: Env, merchant: Address) -> MerchantStatus;
+}
+
+/// Mirror of `merchant_registry::MerchantStatus`, used to decode the
+/// `is_approved` result across the contract boundary.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MerchantStatus {
+    NotFound,
+    Active,
+    Suspended,
+    Terminated,
 }
 
 #[contracttype]
