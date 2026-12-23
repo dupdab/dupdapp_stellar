@@ -2,7 +2,16 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env, Vec,
+};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    InvalidAmount = 1,
+}
 
 /// Hard ceiling for a single-transaction fee amount in stroops.
 /// Prevents an integer overflow in `amount * fee_bps` when both are large.
@@ -192,7 +201,7 @@ impl FeeCalculatorContract {
         Self::require_authorized_caller(&env, &caller);
 
         if amount <= 0 {
-            panic!("amount must be > 0");
+            panic_with_error!(&env, Error::InvalidAmount);
         }
         // Guard against overflow in amount * fee_bps (issue #1508).
         if amount > MAX_AMOUNT_FOR_FEE {

@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::{FeeCalculatorContract, FeeCalculatorContractClient, FeeTier};
+use crate::{Error, FeeCalculatorContract, FeeCalculatorContractClient, FeeTier};
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     vec, Address, Env,
@@ -159,6 +159,33 @@ fn test_zero_bps_tier_still_charges_minimum_floor() {
     assert_eq!(fee, amount * 10 / 10_000);
     assert_eq!(net, amount - fee);
     assert!(fee > 0);
+}
+
+#[test]
+fn test_zero_amount_returns_invalid_amount() {
+    let (_env, client, _admin, merchant, settlement_caller) = setup_env();
+
+    let result = client.try_calculate_fee(&settlement_caller, &merchant, &0);
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+}
+
+#[test]
+fn test_negative_amount_returns_invalid_amount() {
+    let (_env, client, _admin, merchant, settlement_caller) = setup_env();
+
+    let result = client.try_calculate_fee(&settlement_caller, &merchant, &-1);
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+}
+
+#[test]
+fn test_one_stroop_returns_minimum_fee() {
+    let (_env, client, admin, merchant, settlement_caller) = setup_env();
+
+    client.set_min_fee(&admin, &10);
+    let (fee, net, bps) = client.calculate_fee(&settlement_caller, &merchant, &1);
+    assert_eq!(bps, 150);
+    assert_eq!(fee, 10);
+    assert_eq!(net, 0);
 }
 
 #[test]
