@@ -34,6 +34,10 @@ pub enum DataKey {
     RouteDisabled(Route),
     // Issue #1517: Admin-configurable max oracle price age in seconds
     MaxOracleAgeSeconds,
+    // Issue #1783: Admin-configurable price feed contract address
+    PriceFeed,
+    // Issue #1783: Pending price feed update (address, executable_at)
+    PendingPriceFeed,
 }
 
 #[contracttype]
@@ -109,7 +113,12 @@ pub enum Error {
     RouteDisabled = 4,
     // Issue #1517
     OraclePriceTooOld = 5,
+    // Issue #1783
+    TimelockNotElapsed = 6,
 }
+
+// Issue #1783: Default delay applied to price feed address updates.
+const DEFAULT_PRICE_FEED_TIMELOCK_SECONDS: u64 = 86_400;
 
 // Issue #1517: Default max oracle age (5 minutes) used until the admin configures one.
 const DEFAULT_MAX_ORACLE_AGE_SECONDS: u64 = 300;
@@ -551,6 +560,58 @@ impl LiquidityRouter {
         require_router_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::RouteFailures(route), &0u32);
         Ok(())
+    }
+
+    /// Issue #1783: Admin-gated setter for the price feed contract address.
+    /// The change is queued and only takes effect once the timelock elapses.
+    pub fn set_price_feed(
+        env: Env,
+        admin: Address,
+        price_feed: Address,
+        timelock_seconds: u64,
+    ) -> Result<(), Error> {
+        require_router_admin(&env, &admin)?;
+        let delay = if timelock_seconds == 0 {
+            DEFAULT_PRICE_FEED_TIMELOCK_SECONDS
+        } else {
+            timelock_seconds
+        };
+        let executable_at = env.ledger().timestamp().saturating_add(delay);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingPriceFeed, &(price_feed.clone(), executable_at));
+        env.events().publish(
+            ("LIQUIDITY_ROUTER", "price_feed_update_queued"),
+            (price_feed, executable_at),
+        );
+        Ok(())
+    }
+
+    /// Issue #1783: Applies a queued price feed update once its timelock has
+    /// elapsed. Returns `Error::TimelockNotElapsed` while still pending.
+    pub fn apply_price_feed_update(env: Env, admin: Address) -> Result<Address, Error> {
+        require_router_admin(&env, &admin)?;
+        let (price_feed, executable_at): (Address, u64) = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingPriceFeed)
+            .ok_or(Error::InvalidInput)?;
+        if env.ledger().timestamp() < executable_at {
+            return Err(Error::TimelockNotElapsed);
+        }
+        let previous: Option<Address> = env.storage().instance().get(&DataKey::PriceFeed);
+        env.storage().instance().set(&DataKey::PriceFeed, &price_feed);
+        env.storage().instance().remove(&DataKey::PendingPriceFeed);
+        env.events().publish(
+            ("LIQUIDITY_ROUTER", "price_feed_updated"),
+            (previous, price_feed.clone()),
+        );
+        Ok(price_feed)
+    }
+
+    /// Issue #1783: Currently configured price feed contract address.
+    pub fn get_price_feed(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PriceFeed)
     }
 
     /// Issue #1516: Admin re-enables a route and clears its failure count.

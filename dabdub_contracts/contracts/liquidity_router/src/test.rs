@@ -525,3 +525,34 @@ fn test_route_selected_event_emitted() {
     let found = events.iter().any(|(_, _, data)| data == expected.clone().into_val(&env));
     assert!(found);
 }
+
+// Issue #1783: price feed address is admin-configurable behind a timelock.
+#[test]
+fn test_price_feed_update_with_timelock() {
+    use soroban_sdk::testutils::Ledger;
+    let (env, client, admin) = setup();
+    let feed = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+
+    assert_eq!(client.get_price_feed(), None);
+
+    client.set_price_feed(&admin, &feed, &100);
+    // Timelock has not elapsed yet.
+    let res = client.try_apply_price_feed_update(&admin);
+    assert_eq!(res, Err(Ok(Error::TimelockNotElapsed)));
+    assert_eq!(client.get_price_feed(), None);
+
+    env.ledger().set_timestamp(1_100);
+    let applied = client.apply_price_feed_update(&admin);
+    assert_eq!(applied, feed);
+    assert_eq!(client.get_price_feed(), Some(feed));
+}
+
+#[test]
+fn test_set_price_feed_non_admin_rejected() {
+    let (env, client, _admin) = setup();
+    let other = Address::generate(&env);
+    let feed = Address::generate(&env);
+    let res = client.try_set_price_feed(&other, &feed, &100);
+    assert_eq!(res, Err(Ok(Error::NotAdmin)));
+}
