@@ -696,6 +696,8 @@ impl PaymentEscrowContract {
     /// The caller must be the admin OR the payment's own merchant (issue #1497).
     /// A merchant can only release their own payments; calling release on a
     /// payment belonging to a different merchant panics with "Unauthorized".
+    /// An admin-initiated release also requires the payment's merchant to
+    /// co-sign the invocation (issue #1838).
     pub fn release(env: Env, caller: Address, payment_id: BytesN<32>) -> Result<(), ContractError> {
         // Reentrancy guard (issue #1494).
         Self::enter_reentrancy_guard(&env);
@@ -1274,12 +1276,6 @@ impl PaymentEscrowContract {
         }
         Ok(())
     }
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        if caller != &admin {
-            return Err(ContractError::NotAdmin);
-        }
-        Ok(())
-    }
 
     fn require_large_action_authorization(env: &Env, caller: &Address, amount: i128) {
         let threshold: i128 = env
@@ -1306,9 +1302,14 @@ impl PaymentEscrowContract {
     /// Allow caller if they are the admin OR the payment's own merchant.
     /// This prevents one merchant from releasing another merchant's escrow
     /// (issue #1497).
+    ///
+    /// When the caller is the admin, the payment's merchant must also
+    /// authorize the invocation (co-signature). A compromised admin key alone
+    /// therefore cannot move merchant funds out of escrow (issue #1838).
     fn require_admin_or_payment_merchant(env: &Env, caller: &Address, payment: &PaymentEscrow) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         if caller == &admin {
+            payment.merchant.require_auth();
             return;
         }
         if caller == &payment.merchant {
