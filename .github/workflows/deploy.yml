@@ -187,6 +187,20 @@ jobs:
           retention-days: 1
 
       # ------------------------------------------------------------------
+      # Post-deployment verification: every contract ID written to
+      # deployments/*.json must exist on-chain. Fails the workflow when a
+      # written ID does not pass verify-deployment.sh.
+      # ------------------------------------------------------------------
+      - name: Verify deployed contract IDs
+        run: |
+          set -euo pipefail
+          stellar network add testnet \
+            --rpc-url https://soroban-testnet.stellar.org \
+            --network-passphrase "Test SDF Network ; September 2015"
+          DEPLOYMENTS_DIR="$GITHUB_WORKSPACE/deployments" STELLAR_NETWORK=testnet \
+            bash scripts/verify-deployment.sh
+
+      # ------------------------------------------------------------------
       # Record the deployed WASM hashes in a deploy manifest. This is the
       # known-good set used by the rollback procedure documented at the top
       # of this file. It is only written after a fully successful deploy, so
