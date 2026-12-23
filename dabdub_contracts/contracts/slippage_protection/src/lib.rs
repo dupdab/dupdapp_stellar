@@ -2,7 +2,7 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
 
 const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100; // 1%
 const DEFAULT_TWAP_WINDOW: u32 = 10; // ledgers
@@ -50,6 +50,12 @@ struct PairMaxSlippageUpdatedEvent {
 struct TwapWindowUpdatedEvent {
     old_window: u32,
     new_window: u32,
+}
+
+#[contracttype]
+struct ConfigQueriedEvent {
+    caller: Address,
+    config_key: Symbol,
 }
 
 #[contract]
@@ -220,21 +226,29 @@ impl SlippageProtectionContract {
         );
     }
 
-    pub fn get_max_slippage(env: Env) -> u32 {
+    /// Admin: returns the global max slippage (bps). Emits a `ConfigQueried`
+    /// event so reads of slippage configuration can be audited.
+    pub fn get_max_slippage(env: Env, caller: soroban_sdk::Address) -> u32 {
+        Self::require_admin_read(&env, &caller, "max_slippage_bps");
         Self::global_max_slippage(&env)
     }
 
-    /// Returns the effective max slippage (bps) for the given pair: the
+    /// Admin: returns the effective max slippage (bps) for the given pair: the
     /// per-pair override if one exists, otherwise the global default.
+    /// Emits a `ConfigQueried` event.
     pub fn get_pair_max_slippage(
         env: Env,
+        caller: soroban_sdk::Address,
         asset_a: soroban_sdk::Address,
         asset_b: soroban_sdk::Address,
     ) -> u32 {
+        Self::require_admin_read(&env, &caller, "pair_max_slippage_bps");
         Self::pair_max_slippage(&env, &asset_a, &asset_b)
     }
 
-    pub fn get_twap_window(env: Env) -> u32 {
+    /// Admin: returns the TWAP window (ledgers). Emits a `ConfigQueried` event.
+    pub fn get_twap_window(env: Env, caller: soroban_sdk::Address) -> u32 {
+        Self::require_admin_read(&env, &caller, "twap_window");
         Self::twap_window(&env)
     }
 
@@ -247,6 +261,20 @@ impl SlippageProtectionContract {
         if caller != &admin {
             panic!("Not admin");
         }
+    }
+
+    /// Authenticates an admin read of slippage config and emits a
+    /// `ConfigQueried` event naming the caller and the key that was read.
+    fn require_admin_read(env: &Env, caller: &soroban_sdk::Address, config_key: &str) {
+        caller.require_auth();
+        Self::require_admin(env, caller);
+        env.events().publish(
+            ("SLIPPAGE_PROTECTION", "config_queried"),
+            ConfigQueriedEvent {
+                caller: caller.clone(),
+                config_key: Symbol::new(env, config_key),
+            },
+        );
     }
 
     fn global_max_slippage(env: &Env) -> u32 {
