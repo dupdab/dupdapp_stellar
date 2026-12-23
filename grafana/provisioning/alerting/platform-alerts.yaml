@@ -191,6 +191,98 @@ groups:
           severity: warning
           team: platform
 
+      # Dispute rate > 5% of payments in the last hour → page on-call
+      - uid: dispute_rate_high
+        title: Dispute Rate High (> 5% of payments in 1h)
+        condition: C
+        data:
+          - refId: A
+            queryType: ''
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: |
+                increase(disputes_opened_total[1h])
+                / (increase(payment_settled_total[1h]) + 0.0001)
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            queryType: ''
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.05
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+              refId: C
+              type: classic_conditions
+        noDataState: NoData
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: Dispute rate exceeded 5% of payments over the last hour
+          description: 'Disputes: {{ $values.A.Value | humanizePercentage }} of payments settled in the last hour'
+          runbook_url: https://wiki.cheesepay.xyz/runbooks/dispute-spike
+        labels:
+          severity: critical
+          team: oncall
+
+      # More than 10 disputes opened against the same merchant in 24h → page on-call
+      - uid: merchant_dispute_spike
+        title: Merchant Dispute Spike (> 10 disputes in 24h)
+        condition: C
+        data:
+          - refId: A
+            queryType: ''
+            relativeTimeRange:
+              from: 86400
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum by (merchant_id) (increase(disputes_opened_total[24h]))
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            queryType: ''
+            relativeTimeRange:
+              from: 86400
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 10
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+              refId: C
+              type: classic_conditions
+        noDataState: NoData
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: Merchant {{ $labels.merchant_id }} has more than 10 disputes opened in 24h
+          description: 'Merchant {{ $labels.merchant_id }} disputes opened in the last 24h: {{ $values.A.Value }}'
+          runbook_url: https://wiki.cheesepay.xyz/runbooks/dispute-spike
+        labels:
+          severity: critical
+          team: oncall
+
 contactPoints:
   - orgId: 1
     name: CheesePay Slack
@@ -226,4 +318,8 @@ policies:
       - receiver: CheesePay Email
         matchers:
           - severity = critical
+        continue: true
+      - receiver: CheesePay Email
+        matchers:
+          - team = oncall
         continue: true
