@@ -418,21 +418,12 @@ on:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       # `make check-wasm-size` depends on `make build-optimised`, which shells
-      # out to wasm-opt. Installed the same way deploy.yml does it.
-      - name: Install wasm-opt
+      # out to wasm-opt and then validates each optimised binary with
+      # wasm-validate (wabt). Installed the same way deploy.yml does it.
+      - name: Install wasm-opt and wasm-validate
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y binaryen
-
-      # Builds every workspace contract to wasm, runs wasm-opt -Oz over the
-      # output, and fails when any contract exceeds the 64 KB Soroban deploy
-      # limit. deploy.yml already gates this on `main`; running it here means a
-      # pull request that grows a contract past the limit is caught before it
-      # merges rather than after. The target also e
-      - name: Install wasm-opt
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y binaryen
+          sudo apt-get install -y binaryen wabt
 
       # Builds every workspace contract to wasm, runs wasm-opt -Oz over the
       # output, and fails when any contract exceeds the 64 KB Soroban deploy

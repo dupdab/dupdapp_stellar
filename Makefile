@@ -225,6 +225,8 @@ build-optimised: build
 	@for wasm in $(WASM_DIR)/*.wasm; do \
 		echo "  optimising $$wasm"; \
 		wasm-opt $(WASM_OPT_LEVEL) --output $$wasm $$wasm; \
+		echo "  validating $$wasm"; \
+		wasm-validate $$wasm || { echo "ERROR: wasm-validate rejected $$wasm" >&2; exit 1; }; \
 	done
 	@echo "Done."
 	@echo ""

@@ -100,6 +100,7 @@ switching.
 - Rust with the `wasm32v1-none` target
 - [`stellar-cli`](https://developers.stellar.org/docs/tools/developer-tools) (for deployment)
 - `wasm-opt` (binaryen), for optimised release builds
+- `wasm-validate` (wabt toolkit), to validate the optimised WASM output
 
 ### Rust formatting
 
