@@ -28,8 +28,8 @@ fn test_admin_can_update_twap_window() {
     env.mock_all_auths();
     let (client, _admin) = setup(&env);
 
-    client.set_twap_window(&5u32);
-    assert_eq!(client.get_twap_window(), 5u32);
+    client.set_twap_window(&12u32);
+    assert_eq!(client.get_twap_window(), 12u32);
 }
 
 #[test]
