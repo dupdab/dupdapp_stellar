@@ -83,6 +83,12 @@ pub struct MerchantRecord {
     /// (e.g. a VIP or promotional arrangement), not that no fee was ever
     /// configured.
     pub fee_bps: u32,
+    /// Ledger sequence at which the merchant's public key was last rotated
+    /// (issue #1763). `0` means the key has never been rotated since
+    /// registration. Escrow contracts compare this against the ledger at
+    /// which a payment was authorized so that pending escrows authorized
+    /// under a superseded key are rejected after rotation.
+    pub key_updated_at_ledger: u32,
 }
 
 /// Rich merchant status query result.
@@ -212,6 +218,14 @@ struct MerchantUpdatedEvent {
     name: String,
 }
 
+#[contracttype]
+struct MerchantKeyUpdatedEvent {
+    merchant: Address,
+    old_public_key: Address,
+    new_public_key: Address,
+    key_updated_at_ledger: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Contract
 // ---------------------------------------------------------------------------
@@ -327,6 +341,7 @@ impl MerchantRegistryContract {
             status: MerchantStatus::Active,
             kyc_verified: false,
             fee_bps: DEFAULT_FEE_BPS,
+            key_updated_at_ledger: 0,
         };
         env.storage().persistent().set(&key, &record);
 
@@ -382,6 +397,43 @@ impl MerchantRegistryContract {
                 merchant,
                 old_name,
                 name,
+            },
+        );
+    }
+
+    /// Rotate a merchant's public key (issue #1763). Callable by admin only.
+    ///
+    /// Records the ledger at which the rotation happened in
+    /// `key_updated_at_ledger` so that escrow contracts can reject pending
+    /// payments that were authorized under the superseded key.
+    pub fn update_merchant_public_key(
+        env: Env,
+        caller: Address,
+        merchant: Address,
+        new_public_key: Address,
+    ) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let key = DataKey::Merchant(merchant.clone());
+        let mut record: MerchantRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Merchant not found");
+
+        let old_public_key = record.merchant.clone();
+        record.merchant = new_public_key.clone();
+        record.key_updated_at_ledger = env.ledger().sequence();
+        env.storage().persistent().set(&key, &record);
+
+        env.events().publish(
+            ("REGISTRY", "merchant_key_updated"),
+            MerchantKeyUpdatedEvent {
+                merchant,
+                old_public_key,
+                new_public_key,
+                key_updated_at_ledger: record.key_updated_at_ledger,
             },
         );
     }
@@ -575,6 +627,17 @@ impl MerchantRegistryContract {
     /// Fetch a single merchant record. Returns `None` if not registered.
     pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
         env.storage().persistent().get(&DataKey::Merchant(merchant))
+    }
+
+    /// Ledger at which the merchant's public key was last rotated (issue #1763).
+    /// Returns `0` for merchants that have never rotated their key, and for
+    /// unregistered merchants.
+    pub fn get_key_updated_at_ledger(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<DataKey, MerchantRecord>(&DataKey::Merchant(merchant))
+            .map(|record| record.key_updated_at_ledger)
+            .unwrap_or(0)
     }
 
     /// Return the current fee tier for a merchant.
