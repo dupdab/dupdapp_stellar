@@ -49,8 +49,9 @@ on:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.82.0"
           targets: wasm32v1-none
 
       - name: Install wasm-opt
@@ -69,8 +70,9 @@ on:
         run: make help
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.82.0"
           targets: wasm32v1-none
 
       - name: Install wasm-opt
@@ -86,7 +88,9 @@ on:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
       - name: Run batch_payments instruction benchmark
         working-directory: dabdub_contracts
         run: |
@@ -582,5 +586,7 @@ on:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
 

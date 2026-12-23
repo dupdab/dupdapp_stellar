@@ -30,6 +30,8 @@ Each entry records:
 
 ### Added
 - `CHANGELOG.md` tracking contract version history (this file).
+- `dabdub_contracts/rust-toolchain.toml` pinning the Rust toolchain to 1.82.0;
+  CI workflows use the pinned version and Dependabot bumps it (#1805).
 
 ## [Unreleased]
 
