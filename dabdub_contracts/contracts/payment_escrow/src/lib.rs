@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    TokenTransferFailed = 24,
 }
 
 #[contracttype]
@@ -72,6 +73,11 @@ pub enum PaymentStatus {
     Disputed,
     Released,
     Expired,
+    /// The release was authorised and the outbound token transfer was attempted
+    /// but the token contract rejected it (e.g. a frozen trustline). The record
+    /// is kept in this state so the payment is not silently lost and can be
+    /// retried once the token contract accepts transfers again.
+    ReleasedPending,
 }
 
 #[contracttype]
@@ -714,12 +720,16 @@ impl PaymentEscrowContract {
 
         // CEI: mark the payment settled before invoking the token callback so a
         // malicious recipient cannot re-enter `release` / `refund` and double-claim
-        // funds while the status is still `Pending`.
+        // funds while the status is still `Pending`. The record is persisted in
+        // `ReleasedPending` first so that a rejected token transfer (e.g. a frozen
+        // trustline) leaves the payment in a consistent, retryable state instead of
+        // losing the record or reverting to `Pending`.
         payment.released_amount = payment.amount;
-        payment.status = PaymentStatus::Released;
+        payment.status = PaymentStatus::ReleasedPending;
         let release_key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&release_key, &payment);
 
-        Self::transfer_from_contract(&env, &payment.merchant, remaining, &payment.asset_type);
+        Self::transfer_from_contract(&env, &payment.merchant, remaining, &payment.asset_type)?;
 
         env.storage().persistent().remove(&release_key);
 
@@ -1389,13 +1399,12 @@ impl PaymentEscrowContract {
         recipient: &Address,
         amount: i128,
         asset_type: &AssetType,
-    ) {
+    ) -> Result<(), ContractError> {
         let token_addr = Self::token_address(env, asset_type);
-        token::Client::new(env, &token_addr).transfer(
-            &env.current_contract_address(),
-            recipient,
-            &amount,
-        );
+        token::Client::new(env, &token_addr)
+            .try_transfer(&env.current_contract_address(), recipient, &amount)
+            .map_err(|_| ContractError::TokenTransferFailed)?;
+        Ok(())
     }
 
     fn require_emergency_signer(env: &Env, signer: &Address) -> Result<(), ContractError> {
