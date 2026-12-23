@@ -1359,6 +1359,42 @@ fn test_emergency_drain_drains_both_usdc_and_xlm() {
     assert_eq!(xlm_client.balance(&emergency_treasury), 300_000_000);
 }
 
+// ── Failing USDC token contract (#1752) ──────────────────────────────────────
+
+/// Minimal token contract whose `transfer` always fails, used to prove that a
+/// token-level transfer error leaves escrow state untouched.
+#[soroban_sdk::contract]
+pub struct FailingToken;
+
+#[soroban_sdk::contractimpl]
+impl FailingToken {
+    pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {
+        panic!("token transfer failed");
+    }
+}
+
+#[test]
+fn test_release_fails_when_usdc_transfer_errors() {
+    let (env, client, contract_id, admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 210);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+
+    // Point the escrow's USDC slot at a token contract that always fails.
+    let failing_token = env.register(FailingToken, ());
+    client.set_usdc_token(&admin, &failing_token);
+
+    let result = client.try_release(&admin, &payment_id);
+    assert!(result.is_err());
+
+    // Escrow state must be unchanged: still deposited, nothing released.
+    let payment = client.get_payment(&payment_id);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
+    assert_eq!(payment.released_amount, 0);
+    assert_eq!(client.get_balance(&payment_id), 250_000_000);
+    assert_eq!(token::Client::new(&env, &_usdc).balance(&contract_id), 250_000_000);
+}
+
 #[test]
 #[should_panic(expected = "No escrow funds to drain")]
 fn test_emergency_drain_xlm_only_panics_when_no_funds() {
