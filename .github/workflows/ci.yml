@@ -250,6 +250,12 @@ on:
       - name: Build WASM and check size budget
         run: make check-wasm-size
 
+      # Verifies that every deployed contract recorded in deployments/*.json
+      # has a WASM SHA-256 hash matching the artifact built from this commit,
+      # so a deployment whose on-chain code does not match the source fails CI.
+      - name: Verify deployed WASM hashes match built artifacts
+        run: bash scripts/verify-deployment.sh
+
       # Reproducible-build verification (issue #1567): rebuild the wasm from a
       # clean target directory with the pinned toolchain and locked deps, then
       # compare the resulting hashes against the first build. Any mismatch

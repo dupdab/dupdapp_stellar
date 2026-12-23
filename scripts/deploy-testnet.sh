@@ -85,16 +85,20 @@ NODE
 save_contract_id() {
   local name="$1"
   local contract_id="$2"
-  CONTRACT_NAME="$name" CONTRACT_ID="$contract_id" node - "$DEPLOYMENTS_FILE" <<'NODE'
+  local wasm_sha256="$3"
+  CONTRACT_NAME="$name" CONTRACT_ID="$contract_id" WASM_SHA256="$wasm_sha256" node - "$DEPLOYMENTS_FILE" <<'NODE'
 const fs = require("node:fs");
 const [file] = process.argv.slice(2);
 const deployment = JSON.parse(fs.readFileSync(file, "utf8"));
-deployment.contracts[process.env.CONTRACT_NAME] = process.env.CONTRACT_ID;
+deployment.contracts[process.env.CONTRACT_NAME] = {
+  contract_id: process.env.CONTRACT_ID,
+  wasm_sha256: process.env.WASM_SHA256,
+};
 fs.writeFileSync(file, JSON.stringify(deployment, null, 2) + "\n");
 NODE
   printf -v "${name}_id" '%s' "$contract_id"
   export "${name}_id"
-  echo "Deployed $name: $contract_id"
+  echo "Deployed $name: $contract_id (wasm sha256 $wasm_sha256)"
 }
 
 deploy_contract() {
@@ -108,6 +112,9 @@ deploy_contract() {
     exit 1
   fi
 
+  local wasm_sha256
+  wasm_sha256="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));' "$wasm")"
+
   if [[ "$#" -gt 0 ]]; then
     output="$(stellar contract deploy --wasm "$wasm" --source "$SOURCE_ACCOUNT" --network testnet -- "$@" 2>&1)"
   else
@@ -120,7 +127,7 @@ deploy_contract() {
     printf '%s\n' "$output" >&2
     exit 1
   fi
-  save_contract_id "$name" "$contract_id"
+  save_contract_id "$name" "$contract_id" "$wasm_sha256"
 }
 
 invoke_contract() {

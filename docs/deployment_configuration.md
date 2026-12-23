@@ -10,8 +10,8 @@ automated workflow reads its own values from GitHub Actions **variables**
 For local manual deployments, `make deploy-testnet` uses the same public
 configuration values under the unprefixed names shown below. It also requires
 the CLI's `SOROBAN_SOURCE_ACCOUNT` (default `deployer`) to be the
-`DEPLOY_ADMIN` address, and writes IDs incrementally to
-`deployments/testnet.json`.
+`DEPLOY_ADMIN` address, and writes IDs and deployed WASM SHA-256 hashes
+incrementally to `deployments/testnet.json`.
 
 Values are per-network, prefixed `TESTNET_` or `MAINNET_`. The deploy step
 checks every required variable up front and fails naming the missing one, rather
