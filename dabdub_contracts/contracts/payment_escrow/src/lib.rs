@@ -150,12 +150,17 @@ struct DepositEvent {
 #[contracttype]
 struct EscrowStateEvent {
     payment_id: BytesN<32>,
+    /// Merchant that owns the payment (issue #1760). Carried on every payment
+    /// lifecycle event so the backend indexer can route the event to the
+    /// correct merchant without a database lookup.
+    merchant_id: Address,
     amount: i128,
 }
 
 #[contracttype]
 struct EscrowClosedEvent {
     payment_id: BytesN<32>,
+    merchant_id: Address,
 }
 
 /// Emitted when a payment transitions to Expired status (issue #1496).
@@ -728,6 +733,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "release"),
             EscrowStateEvent {
                 payment_id: payment_id.clone(),
+                merchant_id: payment.merchant.clone(),
                 amount: remaining,
             },
         );
@@ -735,6 +741,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "EscrowClosed"),
             EscrowClosedEvent {
                 payment_id: payment_id.clone(),
+                merchant_id: payment.merchant.clone(),
             },
         );
 
@@ -780,12 +787,19 @@ impl PaymentEscrowContract {
 
         env.events().publish(
             ("ESCROW", "release"),
-            EscrowStateEvent { payment_id: payment_id.clone(), amount },
+            EscrowStateEvent {
+                payment_id: payment_id.clone(),
+                merchant_id: payment.merchant.clone(),
+                amount,
+            },
         );
         if fully_released {
             env.events().publish(
                 ("ESCROW", "EscrowClosed"),
-                EscrowClosedEvent { payment_id: payment_id.clone() },
+                EscrowClosedEvent {
+                    payment_id: payment_id.clone(),
+                    merchant_id: payment.merchant.clone(),
+                },
             );
         }
         Ok(())
@@ -827,6 +841,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "expired"),
             EscrowStateEvent {
                 payment_id: payment_id.clone(),
+                merchant_id: payment.merchant.clone(),
                 amount: remaining,
             },
         );
@@ -834,6 +849,7 @@ impl PaymentEscrowContract {
             ("ESCROW", "EscrowClosed"),
             EscrowClosedEvent {
                 payment_id: payment_id.clone(),
+                merchant_id: payment.merchant.clone(),
             },
         );
         Ok(())
