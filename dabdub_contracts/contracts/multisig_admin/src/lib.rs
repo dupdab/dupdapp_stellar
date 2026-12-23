@@ -16,6 +16,12 @@ use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Addr
 const THRESHOLD: u32 = 2;
 const EXPIRY_SECONDS: u64 = 24 * 60 * 60; // 24 hours
 
+/// Number of ledgers a collected signature remains valid after it is cast.
+/// A signature whose `valid_until_ledger` is below the current ledger is
+/// expired and no longer counts toward quorum; the signer may re-sign to
+/// refresh the expiry.
+const SIGNATURE_VALIDITY_LEDGERS: u32 = 720; // ~1 hour at 5s ledgers
+
 /// Maximum number of signers that may be configured. Bounds the size of the
 /// stored signer set and the length of signature-verification loops.
 const MAX_SIGNERS: u32 = 20;
@@ -32,6 +38,18 @@ const SIGNER_ROTATION_TIMELOCK_SECONDS: u64 = 48 * 60 * 60; // 48 hours
 pub enum Error {
     /// Adding a signer would exceed [`MAX_SIGNERS`].
     TooManySigners = 1,
+    /// A required signature has expired and must be re-signed.
+    SignatureExpired = 2,
+}
+
+/// A single collected signature together with the ledger at which it stops
+/// being valid. `valid_until_ledger` is set at signing time and refreshed when
+/// the signer re-signs.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signature {
+    pub signer: Address,
+    pub valid_until_ledger: u32,
 }
 
 #[contracttype]
@@ -42,6 +60,8 @@ pub struct Proposal {
     pub operation: String,
     pub args: Bytes,
     pub approvals: Vec<Address>,
+    /// Per-signer expiry ledger, parallel to `approvals`.
+    pub signatures: Vec<Signature>,
     pub created_at: u64,
     pub expires_at: u64,
     pub executed: bool,
@@ -195,6 +215,11 @@ impl MultisigAdminContract {
         let now = env.ledger().timestamp();
         let mut approvals = vec![&env];
         approvals.push_back(caller.clone());
+        let mut signatures = vec![&env];
+        signatures.push_back(Signature {
+            signer: caller.clone(),
+            valid_until_ledger: Self::signature_expiry(&env),
+        });
 
         let mut proposal = Proposal {
             id: proposal_id,
@@ -202,6 +227,7 @@ impl MultisigAdminContract {
             operation: operation.clone(),
             args,
             approvals,
+            signatures,
             created_at: now,
             expires_at: now.saturating_add(EXPIRY_SECONDS),
             executed: false,
