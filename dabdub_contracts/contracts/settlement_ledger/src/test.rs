@@ -281,6 +281,18 @@ fn test_escrow_check_rejects_amount_above_release_amount() {
 }
 
 #[test]
+fn test_escrow_check_rejects_unknown_payment() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    let escrow_id = env.register(payment_escrow::PaymentEscrowContract, ());
+    client.set_payment_escrow_contract(&admin, &escrow_id);
+
+    let result = record_checked(&client, &admin, &env, 134, &merchant, 5_000);
+    assert_eq!(result, Err(Error::PaymentNotFound));
+    assert_eq!(client.settlement_count(&merchant), 0);
+}
+
+#[test]
 #[should_panic(expected = "not admin")]
 fn test_record_settlement_unauthorized_caller_panics() {
     let (env, _admin, client) = setup();

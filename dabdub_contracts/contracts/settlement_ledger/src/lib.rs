@@ -3,7 +3,54 @@
 mod test;
 
 use fee_calculator::FeeCalculatorContractClient;
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contractclient, contracterror, contractimpl, contracttype, vec, Address, BytesN, Env,
+    String, Vec,
+};
+
+/// Minimal cross-contract view of the payment_escrow contract used to verify
+/// that a settlement refers to a real, released escrow payment.
+#[contractclient(name = "PaymentEscrowClient")]
+#[allow(dead_code)]
+trait PaymentEscrow {
+    fn get_payment(env: Env, payment_id: BytesN<32>) -> EscrowPayment;
+}
+
+/// Mirror of the payment_escrow `PaymentEscrow` record (only the fields the
+/// settlement ledger needs). Field order must match the escrow contract's
+/// `PaymentEscrow` struct so the XDR encoding round-trips.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EscrowPayment {
+    pub payment_id: BytesN<32>,
+    pub amount: i128,
+    pub released_amount: i128,
+    pub disputed_amount: i128,
+    pub merchant: Address,
+    pub customer: Address,
+    pub status: EscrowPaymentStatus,
+    pub expiry: u32,
+    pub dispute_window_end: u32,
+    pub dispute_resolution_deadline: u32,
+    pub dispute_reason: Option<String>,
+    pub asset_type: EscrowAssetType,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowPaymentStatus {
+    Pending,
+    Disputed,
+    Released,
+    Expired,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowAssetType {
+    Xlm,
+    Usdc,
+}
 
 const PAGE_SIZE: u32 = 20;
 /// Upper bound on `limit` for cursor-based merchant queries.
@@ -69,12 +116,18 @@ pub struct MerchantSettlementsPage {
 pub enum Error {
     /// The settlement amount exceeds the escrow release amount.
     AmountMismatch = 1,
+    /// No escrow entry exists for the supplied payment_id.
+    PaymentNotFound = 2,
+    /// The escrow payment exists but is not in the Released state.
+    InvalidPaymentState = 3,
 }
 
 #[contracttype]
 enum DataKey {
     Admin,
     FeeCalculatorContract,
+    /// Address of the payment_escrow contract used for cross-checks.
+    PaymentEscrowContract,
     /// SettlementRecord keyed by payment_id
     Settlement(BytesN<32>),
     /// Legacy unbounded merchant index. New records use page-sized index
@@ -141,6 +194,20 @@ impl SettlementLedgerContract {
         env.storage()
             .instance()
             .set(&DataKey::FeeCalculatorContract, &fee_calculator_contract);
+    }
+
+    /// Configures the payment_escrow contract used to validate settlements.
+    pub fn set_payment_escrow_contract(env: Env, caller: Address, escrow_contract: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .instance()
+            .set(&DataKey::PaymentEscrowContract, &escrow_contract);
+    }
+
+    /// Returns the configured payment_escrow contract, if any.
+    pub fn get_payment_escrow_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PaymentEscrowContract)
     }
 
     /// Transfers authority to write future immutable settlement records.
@@ -263,6 +330,23 @@ impl SettlementLedgerContract {
 
         if escrow_release_amount <= 0 || amount > escrow_release_amount {
             return Err(Error::AmountMismatch);
+        }
+
+        // Cross-check the payment against the payment_escrow contract: the
+        // payment must exist and must be in the Released state.
+        if let Some(escrow_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::PaymentEscrowContract)
+        {
+            let escrow = PaymentEscrowClient::new(&env, &escrow_addr);
+            let payment = match escrow.try_get_payment(&payment_id) {
+                Ok(Ok(payment)) => payment,
+                _ => return Err(Error::PaymentNotFound),
+            };
+            if payment.status != EscrowPaymentStatus::Released {
+                return Err(Error::InvalidPaymentState);
+            }
         }
 
         Ok(Self::record_settlement(
