@@ -215,9 +215,9 @@ struct MerchantTerminatedEvent {
 
 #[contracttype]
 struct MerchantUpdatedEvent {
-    merchant: Address,
-    old_name: String,
-    name: String,
+    merchant_id: Address,
+    updated_fields: Vec<String>,
+    updated_at: u64,
 }
 
 #[contracttype]
@@ -389,16 +389,18 @@ impl MerchantRegistryContract {
             .get(&key)
             .expect("Merchant not found");
 
-        let old_name = record.name.clone();
         record.name = name.clone();
         env.storage().persistent().set(&key, &record);
+
+        let mut updated_fields = Vec::new(&env);
+        updated_fields.push_back(String::from_str(&env, "name"));
 
         env.events().publish(
             ("REGISTRY", "merchant_updated"),
             MerchantUpdatedEvent {
-                merchant,
-                old_name,
-                name,
+                merchant_id: merchant,
+                updated_fields,
+                updated_at: env.ledger().timestamp(),
             },
         );
     }
