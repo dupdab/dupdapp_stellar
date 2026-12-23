@@ -2,7 +2,9 @@
 
 extern crate std;
 
-use crate::{AssetType, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus};
+use crate::{
+    AssetType, ContractError, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus,
+};
 use merchant_registry::{MerchantRegistryContract, MerchantRegistryContractClient};
 use proptest::prelude::*;
 use soroban_sdk::{
@@ -351,6 +353,57 @@ fn test_release_happy_path() {
     let token_client = token::Client::new(&env, &usdc);
     assert_eq!(token_client.balance(&merchant), 250_000_000);
     assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+/// Issue #1758: same-ledger race between `release()` and `dispute()`.
+///
+/// Both entry points read the payment from persistent storage and validate its
+/// status before writing. Soroban executes contract invocations sequentially
+/// within a ledger, so the first invocation to commit wins and the second sees
+/// the updated status:
+///   * `release()` first -> status becomes `Released` and the payment entry is
+///     removed, so `dispute()` fails with `PaymentNotFound`.
+///   * `dispute()` first -> status becomes `Disputed`, so `release()` fails with
+///     `DisputeOpen`.
+/// In both orderings exactly one operation succeeds and the other returns an
+/// error; funds are never released and disputed at the same time.
+#[test]
+fn test_same_ledger_release_then_dispute_race() {
+    let (env, client, _contract_id, admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 91);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+
+    // Both calls happen in the same ledger sequence.
+    let ledger = env.ledger().sequence();
+    client.release(&admin, &payment_id);
+    assert_eq!(env.ledger().sequence(), ledger);
+
+    let err = client
+        .try_dispute(&customer, &payment_id, &String::from_str(&env, "late dispute"))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::PaymentNotFound);
+
+    assert_eq!(client.get_payment(&payment_id).status, PaymentStatus::Released);
+}
+
+#[test]
+fn test_same_ledger_dispute_then_release_race() {
+    let (env, client, _contract_id, admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 92);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+
+    // Both calls happen in the same ledger sequence.
+    let ledger = env.ledger().sequence();
+    client.dispute(&customer, &payment_id, &String::from_str(&env, "race"));
+    assert_eq!(env.ledger().sequence(), ledger);
+
+    let err = client.try_release(&admin, &payment_id).unwrap_err().unwrap();
+    assert_eq!(err, ContractError::DisputeOpen);
+
+    assert_eq!(client.get_payment(&payment_id).status, PaymentStatus::Disputed);
 }
 
 #[test]
