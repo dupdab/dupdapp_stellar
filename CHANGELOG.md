@@ -30,6 +30,9 @@ Each entry records:
 
 ### Added
 - `CHANGELOG.md` tracking contract version history (this file).
+- `docs/security/key-management.md` — admin Stellar keypair storage, hardware
+  wallet usage, offline signing, key ceremony, emergency rotation, and timelock
+  bypass guidance (#1821).
 
 ## [Unreleased]
 
