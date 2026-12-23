@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    InvalidDisputeNote = 24,
 }
 
 #[contracttype]
@@ -63,6 +64,18 @@ pub enum AssetType {
 #[allow(dead_code)]
 trait MerchantRegistry {
     fn is_approved(env: Env, merchant: Address) -> bool;
+}
+
+/// Closed set of reasons a dispute can be opened with. Constraining the reason
+/// to these variants keeps analytics and routing well-defined.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisputeReason {
+    NotDelivered,
+    WrongAmount,
+    DoubleCharge,
+    Fraud,
+    Other,
 }
 
 #[contracttype]
@@ -91,7 +104,9 @@ pub struct PaymentEscrow {
     pub expiry: u32,
     pub dispute_window_end: u32,
     pub dispute_resolution_deadline: u32,
-    pub dispute_reason: Option<String>,
+    pub dispute_reason: Option<DisputeReason>,
+    /// Optional free-text detail. Only accepted when `dispute_reason` is `Other`.
+    pub dispute_note: Option<String>,
     pub asset_type: AssetType,
 }
 
@@ -208,6 +223,7 @@ const DEFAULT_MAX_DISPUTE_WINDOW_LEDGERS: u32 = 51_840;
 // expiry + 1 so the first refundable ledger remains accessible.
 const DEFAULT_MAX_TTL_LEDGERS: u32 = 518_400;
 const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 17_280;
+const MAX_DISPUTE_NOTE_BYTES: u32 = 256;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
@@ -666,6 +682,7 @@ impl PaymentEscrowContract {
             dispute_window_end,
             dispute_resolution_deadline: 0,
             dispute_reason: None,
+            dispute_note: None,
             asset_type,
         };
 
@@ -882,7 +899,13 @@ impl PaymentEscrowContract {
     /// remainder — funds already released to the merchant are not clawed
     /// back. See `test_dispute_after_partial_release_resolves_to_customer`
     /// and `test_dispute_after_partial_release_resolves_to_merchant`.
-    pub fn dispute(env: Env, caller: Address, payment_id: BytesN<32>, _reason: String) -> Result<(), ContractError> {
+    pub fn dispute(
+        env: Env,
+        caller: Address,
+        payment_id: BytesN<32>,
+        reason: DisputeReason,
+        note: Option<String>,
+    ) -> Result<(), ContractError> {
         caller.require_auth();
 
         let mut payment = Self::get_payment(env.clone(), payment_id.clone())?;
@@ -898,6 +921,11 @@ impl PaymentEscrowContract {
         if env.ledger().sequence() > payment.dispute_window_end {
             return Err(ContractError::DisputeWindowExpired);
         }
+        if let Some(ref text) = note {
+            if reason != DisputeReason::Other || text.len() > MAX_DISPUTE_NOTE_BYTES {
+                return Err(ContractError::InvalidDisputeNote);
+            }
+        }
 
         let resolution_deadline = env
             .ledger()
@@ -906,7 +934,8 @@ impl PaymentEscrowContract {
             .expect("Dispute resolution deadline overflow");
         payment.status = PaymentStatus::Disputed;
         payment.dispute_resolution_deadline = resolution_deadline;
-        payment.dispute_reason = Some(_reason.clone());
+        payment.dispute_reason = Some(reason);
+        payment.dispute_note = note;
         let dispute_key = DataKey::Payment(payment_id.clone());
         env.storage().persistent().set(&dispute_key, &payment);
         env.storage()
