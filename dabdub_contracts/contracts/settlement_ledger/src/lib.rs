@@ -24,6 +24,7 @@ pub struct SettlementRecord {
     pub amount: i128,   // gross amount paid
     pub fee: i128,      // platform fee deducted
     pub net: i128,      // amount remitted to merchant (amount - fee)
+    pub fee_rate_bps: u32, // fee rate applied, in basis points (1/10000)
     pub timestamp: u64, // Unix timestamp supplied by the caller (NestJS)
     pub fiat_ref: String, // bank / fiat-rail reference ID
     pub currency: String, // ISO 4217 currency code (e.g. "NGN")
@@ -109,6 +110,7 @@ struct SettlementRecordedEvent {
     amount: i128,
     fee: i128,
     net: i128,
+    fee_rate_bps: u32,
     fiat_ref: String,
 }
 
@@ -360,7 +362,7 @@ impl SettlementLedgerContract {
             .get(&DataKey::FeeCalculatorContract)
             .expect("fee calculator not configured");
         let fee_calculator = FeeCalculatorContractClient::new(&env, &fee_calculator_contract);
-        let (calculated_fee, calculated_net, _) = fee_calculator.calculate_fee(
+        let (calculated_fee, calculated_net, fee_rate_bps) = fee_calculator.calculate_fee(
             &env.current_contract_address(),
             &merchant,
             &amount,
@@ -377,6 +379,7 @@ impl SettlementLedgerContract {
             amount,
             fee,
             net,
+            fee_rate_bps,
             timestamp,
             fiat_ref: fiat_ref.clone(),
             currency,
@@ -438,6 +441,7 @@ impl SettlementLedgerContract {
                 amount,
                 fee,
                 net,
+                fee_rate_bps,
                 fiat_ref,
             },
         );

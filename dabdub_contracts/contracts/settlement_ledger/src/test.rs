@@ -99,7 +99,7 @@ fn test_record_and_get() {
     assert_eq!(r.fee, 200);
     assert_eq!(r.net, 9_800);
     assert_eq!(r.timestamp, 1_700_000_000u64);
-    assert_eq!(r.fiat_currency, currency(&env, "NGN"));
+    assert_eq!(r.currency, currency(&env, "NGN"));
 }
 
 // ── administration ──────────────────────────────────────────────────────────
@@ -342,6 +342,33 @@ fn test_configured_fee() {
     let r = client.get_settlement(&pid(&env, 4));
     assert_eq!(r.fee, 160);
     assert_eq!(r.net, 7_840);
+}
+
+// ── fee rate is persisted and net is verifiable from stored values ───────────
+
+#[test]
+fn test_fee_rate_bps_stored_and_net_verifiable() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+
+    client.record_settlement(
+        &admin,
+        &pid(&env, 6),
+        &merchant,
+        &10_000,
+        &200,
+        &9_800,
+        &1_700_000_000u64,
+        &fiat_ref(&env, "RATE"),
+        &currency(&env, "NGN"),
+    );
+
+    let r = client.get_settlement(&pid(&env, 6));
+    assert_eq!(r.fee_rate_bps, 200);
+    // net = gross - (gross * fee_rate_bps / 10000), recomputed from stored values.
+    let expected_net = r.amount - (r.amount * r.fee_rate_bps as i128 / 10_000);
+    assert_eq!(r.net, expected_net);
+    assert_eq!(r.net, 9_800);
 }
 
 // ── pagination ────────────────────────────────────────────────────────────────
