@@ -7,7 +7,9 @@ version: "3.8"
 services:
   loki:
     image: grafana/loki:2.9.4
-    command: -config.file=/etc/loki/local-config.yaml
+    command: -config.file=/etc/loki/local-config.yaml -config.expand-env=true
+    environment:
+      - LOKI_RETENTION_PERIOD=${LOKI_RETENTION_PERIOD:-168h}
     ports:
       - "3100:3100"
     volumes:
@@ -47,6 +49,9 @@ services:
 volumes:
   loki-data:
   grafana-data:
+
+# Log retention: Loki keeps logs for LOKI_RETENTION_PERIOD (default 168h = 7d)
+# and compacts/deletes older chunks. See monitoring/README.md.
 
 networks:
   observability:
