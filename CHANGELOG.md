@@ -35,7 +35,9 @@ Each entry records:
 
 ### Added
 
-- _Nothing yet._
+- CI now runs `cargo audit --deny high` so HIGH/CRITICAL RustSec advisories
+  fail the build; known non-applicable advisories are documented in
+  `dabdub_contracts/.cargo/audit.toml` (#1800).
 
 ### Changed
 
