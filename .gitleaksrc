@@ -1,0 +1,22 @@
+# gitleaks configuration. Used by the `secret-scan` job in
+# .github/workflows/ci.yml via `gitleaks detect --config .gitleaksrc`.
+#
+# Keep this file minimal. Only add an entry when a finding is confirmed to be a
+# false positive, and document why next to it. Never allowlist a real key.
+
+title = "dupdapp_stellar gitleaks config"
+
+[extend]
+# Keep gitleaks' built-in rules (Stellar/AWS/GitHub/private-key/generic rules).
+useDefault = true
+
+[allowlist]
+description = "Known false positives"
+# Lockfiles contain long base64/hex integrity hashes that trip generic
+# high-entropy rules but are not credentials.
+paths = [
+  '''Cargo\.lock$''',
+  '''package-lock\.json$''',
+  '''pnpm-lock\.yaml$''',
+  '''yarn\.lock$''',
+]
