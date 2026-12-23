@@ -3,10 +3,49 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, vec, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error, vec,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
 };
 
 const MAX_BATCH_SIZE: u32 = 20;
+
+/// Errors surfaced by the batch payments contract.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// A payment referenced a merchant that is not registered in
+    /// `merchant_registry` (issue #1779).
+    MerchantNotFound = 1,
+}
+
+/// Thin client interface for the MerchantRegistry contract.
+#[contractclient(name = "MerchantRegistryClient")]
+#[allow(dead_code)]
+trait MerchantRegistry {
+    fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord>;
+}
+
+/// Mirror of the registry's merchant lifecycle status.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MerchantStatus {
+    Active,
+    Suspended,
+    Terminated,
+}
+
+/// Minimal mirror of the registry's merchant record, used only to detect
+/// whether a merchant is registered (`Some` vs `None`).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MerchantRecord {
+    pub merchant: Address,
+    pub name: String,
+    pub status: MerchantStatus,
+    pub kyc_verified: bool,
+    pub fee_bps: u32,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -15,6 +54,8 @@ enum DataKey {
     MinAmount,
     MaxAmount,
     Counter,
+    /// Optional merchant registry used to validate merchant ids (issue #1779).
+    RegistryContract,
 }
 
 /// A single payment input in the batch.
@@ -100,6 +141,30 @@ impl BatchPaymentContract {
             (soroban_sdk::Symbol::new(&env, "LimitsUpdated"),),
             (min_amount, max_amount),
         );
+    }
+
+    /// Configure (or clear) the merchant registry used to validate merchant
+    /// ids in `create_batch`. Admin-only (issue #1779).
+    pub fn set_registry(env: Env, registry: Option<Address>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic!("contract not initialized"));
+        admin.require_auth();
+
+        match registry {
+            Some(addr) => env
+                .storage()
+                .instance()
+                .set(&DataKey::RegistryContract, &addr),
+            None => env.storage().instance().remove(&DataKey::RegistryContract),
+        }
+    }
+
+    /// Return the configured merchant registry, if any.
+    pub fn get_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::RegistryContract)
     }
 
     /// Create up to 20 payments atomically in a single contract invocation.
