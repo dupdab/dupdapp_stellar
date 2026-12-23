@@ -133,3 +133,33 @@ fn test_twap_ignores_single_manipulated_ledger() {
     assert!(twap < 200i128);
     assert!(!client.check_slippage(&1000i128, &100i128));
 }
+
+#[test]
+fn test_slippage_with_fee_does_not_count_fee_towards_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin) = setup(&env);
+
+    // 2% slippage threshold.
+    client.set_max_slippage(&admin, &200u32);
+
+    // 1.4% slippage on the gross rate plus a 1.5% fee: the fee must not be
+    // counted as slippage, so the check passes.
+    let expected = 10_000i128;
+    let actual = 10_140i128;
+    assert!(client.check_slippage_with_fee(&expected, &actual, &150u32));
+}
+
+#[test]
+#[should_panic]
+fn test_slippage_with_fee_rejects_net_deviation_above_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin) = setup(&env);
+
+    client.set_max_slippage(&admin, &200u32);
+
+    // 3% gross slippage plus a 1.5% fee exceeds the 2% threshold on the net
+    // amount.
+    client.check_slippage_with_fee(&10_000i128, &10_300i128, &150u32);
+}
