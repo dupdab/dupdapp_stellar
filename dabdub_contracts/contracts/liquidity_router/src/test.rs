@@ -538,6 +538,38 @@ fn test_score_route_applies_fee_adjustment() {
     assert_eq!(client.score_route(&Route::StellarClassicDEX, &10_000_000), 10_000_000);
 }
 
+// Issue #1782: total routing failure emits RoutingFailed with the tried routes.
+#[test]
+fn test_routing_failed_event_emitted_on_total_failure() {
+    use soroban_sdk::{testutils::Events, IntoVal, Symbol};
+    let (env, client, _admin) = setup();
+
+    let mut tried = Vec::new(&env);
+    tried.push_back(Route::SorobanAMM);
+    tried.push_back(Route::StellarClassicDEX);
+    let reason = Symbol::new(&env, "no_liquidity");
+
+    client.report_routing_failure(&42, &tried, &reason);
+
+    let expected = RoutingFailed {
+        payment_id: 42,
+        tried_routes: tried,
+        reason,
+    };
+    let events = env.events().all();
+    let found = events.iter().any(|(_, _, data)| data == expected.clone().into_val(&env));
+    assert!(found);
+}
+
+#[test]
+fn test_report_routing_failure_rejects_empty_routes() {
+    use soroban_sdk::Symbol;
+    let (env, client, _admin) = setup();
+    let empty: Vec<Route> = Vec::new(&env);
+    let res = client.try_report_routing_failure(&1, &empty, &Symbol::new(&env, "no_liquidity"));
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
 // Issue #1518: RouteSelected event carries route id, rate and amounts.
 #[test]
 fn test_route_selected_event_emitted() {

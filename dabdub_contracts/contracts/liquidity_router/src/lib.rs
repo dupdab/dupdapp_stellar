@@ -72,6 +72,17 @@ pub struct RouteSelected {
     pub amount_out: i128,
 }
 
+// Issue #1782: Event emitted when every candidate route fails for a
+// conversion, so the backend can raise an AdminAlert instead of failing
+// silently. `tried_routes` lists the routes attempted, in order.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutingFailed {
+    pub payment_id: u64,
+    pub tried_routes: Vec<Route>,
+    pub reason: Symbol,
+}
+
 #[soroban_sdk::contractclient(name = "AmmClient")]
 pub trait AmmInterface {
     fn get_reserves(env: Env) -> (i128, i128);
@@ -611,6 +622,29 @@ impl LiquidityRouter {
     pub fn record_route_success(env: Env, admin: Address, route: Route) -> Result<(), Error> {
         require_router_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::RouteFailures(route), &0u32);
+        Ok(())
+    }
+
+    /// Issue #1782: Emits `RoutingFailed` when every candidate route failed for
+    /// a conversion. Called by the backend/relayer once all routes have been
+    /// exhausted so the failure is reported to the admin rather than dropped.
+    pub fn report_routing_failure(
+        env: Env,
+        payment_id: u64,
+        tried_routes: Vec<Route>,
+        reason: Symbol,
+    ) -> Result<(), Error> {
+        if tried_routes.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "RoutingFailed"),),
+            RoutingFailed {
+                payment_id,
+                tried_routes,
+                reason,
+            },
+        );
         Ok(())
     }
 

@@ -46,6 +46,16 @@ interface DeploymentEvent {
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
+const DEPLOYMENT_TOPIC = 'contract_deployed';
+const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
+// Issue #1782: liquidity_router emits RoutingFailed when every route fails.
+const ROUTING_FAILED_TOPIC = 'RoutingFailed';
+
+interface RoutingFailureEvent {
+  payment_id: string;
+  tried_routes: string[];
+  reason: string;
+}
 interface RbacAuditEntry {
   event: 'RoleAssigned' | 'RoleRevoked';
   account: string;
@@ -359,6 +369,7 @@ export class SorobanEventsService {
       for (const event of result.events) {
         this.indexRbacAuditEvent(event);
         await this.recordDeployment(event);
+        await this.recordRoutingFailure(event);
       }
 
       const nextCursor = result.events[result.events.length - 1].pagingToken;
