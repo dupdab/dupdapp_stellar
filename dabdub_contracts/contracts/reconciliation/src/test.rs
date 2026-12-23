@@ -2,7 +2,7 @@
 
 use crate::{
     MerkleProofNode, ReconciliationCompletedEvent, ReconciliationContract,
-    ReconciliationContractClient, ReconciliationSubmittedEvent,
+    ReconciliationContractClient, ReconciliationPassedEvent, ReconciliationSubmittedEvent,
 };
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
@@ -161,6 +161,28 @@ fn test_complete_reconciliation_emits_reconciliation_completed_event() {
     assert_eq!(payload.run_id, run_id);
     assert_eq!(payload.discrepancies_found, discrepancies_found);
     assert_eq!(payload.timestamp, 1_730_000_000);
+}
+
+#[test]
+fn test_clean_run_emits_reconciliation_passed_event() {
+    let (env, client, admin) = setup_env();
+    env.ledger().set_sequence_number(89);
+    env.ledger().set_timestamp(1_740_000_000);
+
+    let run_id = 7u32;
+    let payments_checked = 42u32;
+    client.emit_reconciliation_passed(&admin, &run_id, &payments_checked);
+
+    let all_events = env.events().all();
+    let event = all_events.last().unwrap();
+
+    let expected_topic = ("RECONCILIATION", "passed").into_val(&env);
+    assert_eq!(event.1, expected_topic);
+
+    let payload = ReconciliationPassedEvent::try_from_val(&env, &event.2).unwrap();
+    assert_eq!(payload.run_id, run_id);
+    assert_eq!(payload.payments_checked, payments_checked);
+    assert_eq!(payload.timestamp, 1_740_000_000);
 }
 
 // ---------------------------------------------------------------------------

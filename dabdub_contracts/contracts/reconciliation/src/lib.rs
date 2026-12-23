@@ -80,6 +80,16 @@ pub struct ReconciliationCompletedEvent {
     pub timestamp: u64,
 }
 
+/// Emitted when a reconciliation run completes with no discrepancies, so a
+/// clean run is distinguishable from a run that never happened.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconciliationPassedEvent {
+    pub run_id: u32,
+    pub payments_checked: u32,
+    pub timestamp: u64,
+}
+
 #[contract]
 pub struct ReconciliationContract;
 
@@ -164,6 +174,27 @@ impl ReconciliationContract {
             ReconciliationCompletedEvent {
                 run_id,
                 discrepancies_found,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    /// Emits a `ReconciliationPassed` event for a run that found no
+    /// discrepancies, so a clean run is not silent.
+    pub fn emit_reconciliation_passed(
+        env: Env,
+        caller: Address,
+        run_id: u32,
+        payments_checked: u32,
+    ) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        env.events().publish(
+            ("RECONCILIATION", "passed"),
+            ReconciliationPassedEvent {
+                run_id,
+                payments_checked,
                 timestamp: env.ledger().timestamp(),
             },
         );

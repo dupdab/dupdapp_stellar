@@ -42,24 +42,21 @@ interface DeploymentEvent {
   deployer: string;
   timestamp: string;
 }
+
+interface ReconciliationEvent {
+  event: 'ReconciliationPassed' | 'ReconciliationFailed';
+  run_id: number;
+  payments_checked: number | null;
+  discrepancies_found: number | null;
+  timestamp: number;
 }
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
-interface RbacAuditEntry {
-  event: 'RoleAssigned' | 'RoleRevoked';
-  account: string;
-  role: string;
-  actor: string;
-  timestamp: number;
-}
-
-interface DeploymentEvent {
-  contract_name: string;
-  wasm_hash: string;
-  deployer: string;
-  timestamp: string;
-}
+const DEPLOYMENT_TOPIC = 'contract_deployed';
+const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
+const RECONCILIATION_TOPIC = 'RECONCILIATION';
+const RECONCILIATION_EVENT_NAMES = new Set(['passed', 'completed']);
 
 @Injectable()
 export class SorobanEventsService {
@@ -358,6 +355,7 @@ export class SorobanEventsService {
 
       for (const event of result.events) {
         this.indexRbacAuditEvent(event);
+        this.indexReconciliationEvent(event);
         await this.recordDeployment(event);
       }
 
