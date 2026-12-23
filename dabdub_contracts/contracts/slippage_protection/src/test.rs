@@ -53,6 +53,30 @@ fn test_twap_window_above_maximum_rejected() {
 }
 
 #[test]
+fn test_max_slippage_below_minimum_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin) = setup(&env);
+
+    let result = client.try_set_max_slippage(&(MIN_SLIPPAGE_BPS - 1));
+    assert_eq!(result, Err(Ok(Error::SlippageTooLow)));
+    assert_eq!(client.get_max_slippage(), DEFAULT_MAX_SLIPPAGE_BPS);
+
+    let zero_result = client.try_set_max_slippage(&0u32);
+    assert_eq!(zero_result, Err(Ok(Error::SlippageTooLow)));
+}
+
+#[test]
+fn test_max_slippage_at_minimum_accepted() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin) = setup(&env);
+
+    client.set_max_slippage(&MIN_SLIPPAGE_BPS);
+    assert_eq!(client.get_max_slippage(), MIN_SLIPPAGE_BPS);
+}
+
+#[test]
 fn test_spot_price_within_twap_passes() {
     let env = Env::default();
     env.mock_all_auths();

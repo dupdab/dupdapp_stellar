@@ -2,11 +2,18 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100; // 1%
+const MIN_SLIPPAGE_BPS: u32 = 10; // 0.1%
 const DEFAULT_TWAP_WINDOW: u32 = 10; // ledgers
 const MAX_TWAP_WINDOW: u32 = 1_000; // ledgers
+
+#[contracterror]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    SlippageTooLow = 1,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -147,9 +154,16 @@ impl SlippageProtectionContract {
     }
 
     /// Admin: update the maximum allowed slippage in basis points.
-    pub fn set_max_slippage(env: Env, caller: soroban_sdk::Address, bps: u32) {
+    pub fn set_max_slippage(
+        env: Env,
+        caller: soroban_sdk::Address,
+        bps: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
@@ -164,6 +178,7 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+        Ok(())
     }
 
     /// Admin: set a per-pair override for the maximum allowed slippage in
@@ -175,9 +190,12 @@ impl SlippageProtectionContract {
         asset_a: soroban_sdk::Address,
         asset_b: soroban_sdk::Address,
         bps: u32,
-    ) {
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
@@ -197,6 +215,7 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+        Ok(())
     }
 
     /// Admin: set the TWAP window (in ledgers) used for slippage reference
