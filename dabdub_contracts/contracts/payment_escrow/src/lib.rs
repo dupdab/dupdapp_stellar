@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    Unauthorized = 24,
 }
 
 #[contracttype]
