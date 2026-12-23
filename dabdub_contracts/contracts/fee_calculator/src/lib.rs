@@ -65,6 +65,7 @@ pub struct FeeCalculatorContract;
 #[contractimpl]
 impl FeeCalculatorContract {
     pub fn __constructor(env: Env, admin: Address, tiers: Vec<FeeTier>, min_fee_bps: u32) {
+        let tiers = Self::sort_tiers(tiers);
         Self::validate_tiers(&tiers);
         if min_fee_bps > 10_000 {
             panic!("min_fee_bps must be <= 10000");
@@ -82,6 +83,7 @@ impl FeeCalculatorContract {
     pub fn set_fee_tiers(env: Env, caller: Address, tiers: Vec<FeeTier>) {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        let tiers = Self::sort_tiers(tiers);
         Self::validate_tiers(&tiers);
         env.storage().instance().set(&DataKey::FeeTiers, &tiers);
 
@@ -304,6 +306,24 @@ impl FeeCalculatorContract {
             }
         }
         panic!("Not authorized");
+    }
+
+    /// Returns the tiers ordered by ascending `threshold_usdc` (issue #1767).
+    /// Insertion sort keeps the ordering deterministic and avoids extra deps.
+    fn sort_tiers(tiers: Vec<FeeTier>) -> Vec<FeeTier> {
+        let mut sorted: Vec<FeeTier> = Vec::new(tiers.env());
+        for i in 0..tiers.len() {
+            let tier = tiers.get(i).unwrap();
+            let mut pos = sorted.len();
+            for j in 0..sorted.len() {
+                if tier.threshold_usdc < sorted.get(j).unwrap().threshold_usdc {
+                    pos = j;
+                    break;
+                }
+            }
+            sorted.insert(pos, tier);
+        }
+        sorted
     }
 
     fn validate_tiers(tiers: &Vec<FeeTier>) {

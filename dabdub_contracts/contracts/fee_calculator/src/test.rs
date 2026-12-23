@@ -97,6 +97,40 @@ fn test_admin_can_update_fee_tiers() {
 }
 
 #[test]
+fn test_reverse_ordered_tiers_are_sorted_and_applied() {
+    let (env, client, admin, merchant, settlement_caller) = setup_env();
+
+    let reverse_tiers = vec![
+        &env,
+        FeeTier {
+            threshold_usdc: 10_000,
+            fee_bps: 100,
+        },
+        FeeTier {
+            threshold_usdc: 1_000,
+            fee_bps: 120,
+        },
+        FeeTier {
+            threshold_usdc: 0,
+            fee_bps: 150,
+        },
+    ];
+
+    client.set_fee_tiers(&admin, &reverse_tiers);
+
+    let stored = client.get_fee_tiers();
+    assert_eq!(stored.get(0).unwrap().threshold_usdc, 0);
+    assert_eq!(stored.get(1).unwrap().threshold_usdc, 1_000);
+    assert_eq!(stored.get(2).unwrap().threshold_usdc, 10_000);
+
+    let (_, _, bps_low) = client.calculate_fee(&settlement_caller, &merchant, &900);
+    assert_eq!(bps_low, 150);
+
+    let (_, _, bps_mid) = client.calculate_fee(&settlement_caller, &merchant, &200);
+    assert_eq!(bps_mid, 120);
+}
+
+#[test]
 fn test_admin_can_set_min_fee() {
     let (_env, client, admin, _merchant, _settlement_caller) = setup_env();
 
