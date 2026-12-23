@@ -24,6 +24,22 @@ const WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 const BPS_DENOMINATOR: i128 = 10_000;
 const DEFAULT_MIN_FEE_BPS: u32 = 10;
 
+/// Number of decimal places for the only denomination this contract accepts
+/// (USDC on Stellar, issue #1770).
+pub const USDC_DECIMALS: u32 = 7;
+
+/// 1 USDC expressed in microUSDC (smallest unit, 7 decimals).
+pub const ONE_USDC: i128 = 10_000_000;
+
+/// Denomination accepted by `calculate_fee`. Amounts are always expressed in
+/// microUSDC (7 decimals) so the fee percentage is never applied to raw
+/// amounts of differing units (issue #1770).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Denomination {
+    Usdc,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeeTier {
@@ -191,14 +207,22 @@ impl FeeCalculatorContract {
             .expect("tiers not initialized")
     }
 
+    /// Compute the fee for `amount`, which must be denominated in microUSDC
+    /// (7 decimals). The denomination is explicit so callers cannot silently
+    /// pass amounts in a different unit (issue #1770).
     pub fn calculate_fee(
         env: Env,
         caller: Address,
         merchant: Address,
         amount: i128,
+        denomination: Denomination,
     ) -> (i128, i128, u32) {
         caller.require_auth();
         Self::require_authorized_caller(&env, &caller);
+
+        match denomination {
+            Denomination::Usdc => {}
+        }
 
         if amount <= 0 {
             panic_with_error!(&env, Error::InvalidAmount);
