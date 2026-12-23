@@ -564,20 +564,6 @@ impl MerchantRegistryContract {
     }
 
     /// Return the current fee tier for a merchant.
-    pub fn get_fee_tier(env: Env, 
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
-    }
-
-    /// Return the current fee tier for a merchant.
     pub fn get_fee_tier(env: Env, merchant: Address) -> u32 {
         env.storage()
             .persistent()
