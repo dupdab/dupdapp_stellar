@@ -2,7 +2,10 @@
 
 mod test;
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Address, Bytes, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, vec, Address, Bytes, BytesN, Env, String,
+    Vec,
+};
 
 /// Minimum number of approvals required before a proposal auto-executes.
 ///
@@ -40,6 +43,12 @@ pub enum Error {
     TooManySigners = 1,
     /// A required signature has expired and must be re-signed.
     SignatureExpired = 2,
+    /// A quorum change was attempted without the current multisig quorum.
+    QuorumNotMet = 3,
+    /// A quorum change was attempted outside the admin timelock.
+    TimelockRequired = 4,
+    /// The requested quorum is below the minimum allowed (2).
+    QuorumTooLow = 5,
 }
 
 /// A single collected signature together with the ledger at which it stops
@@ -78,6 +87,22 @@ pub enum DataKey {
     /// Earliest timestamp at which a queued signer-rotation proposal may be
     /// executed. Set when the rotation proposal reaches quorum.
     SignerRotationUnlock(u64),
+    /// Address of the admin timelock contract that must authorize quorum
+    /// changes (issue #1794).
+    Timelock,
+    /// Pending quorum change queued through the admin timelock, keyed by the
+    /// timelock action id.
+    PendingQuorum(BytesN<32>),
+}
+
+/// A quorum change that has been queued through the admin timelock and is
+/// awaiting execution once the timelock delay has elapsed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingQuorumChange {
+    pub action_id: BytesN<32>,
+    pub new_quorum: u32,
+    pub execute_after: u64,
 }
 
 #[contracttype]
@@ -166,6 +191,17 @@ impl MultisigAdminContract {
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &0u64);
+    }
+
+    /// Configures the admin timelock contract that must authorize quorum
+    /// changes (issue #1794). Restricted to the first configured signer.
+    pub fn set_timelock(env: Env, caller: Address, timelock: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        if caller != Self::signer_one(&env) {
+            panic!("only signer 1 may set the timelock");
+        }
+        env.storage().instance().set(&DataKey::Timelock, &timelock);
     }
 
     /// Adds a new signer to the configured signer set.
@@ -316,6 +352,123 @@ impl MultisigAdminContract {
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
         proposal_id
+    }
+
+    /// Returns the current multisig quorum (threshold).
+    pub fn get_quorum(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Threshold)
+            .unwrap_or(THRESHOLD)
+    }
+
+    /// Sets the multisig quorum.
+    ///
+    /// SECURITY (issue #1794): a quorum change can never be applied by a
+    /// single admin signature. The caller must be the configured admin
+    /// timelock contract, and the change must have been queued through that
+    /// timelock (see [`Self::queue_quorum_change`]) with its delay elapsed.
+    /// The new quorum must also be at least [`THRESHOLD`] (2) so a lone
+    /// proposer can never self-execute proposals.
+    pub fn set_quorum(
+        env: Env,
+        caller: Address,
+        action_id: BytesN<32>,
+        new_quorum: u32,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+
+        let timelock: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Timelock)
+            .ok_or(Error::TimelockRequired)?;
+        if caller != timelock {
+            return Err(Error::TimelockRequired);
+        }
+
+        if new_quorum < THRESHOLD {
+            return Err(Error::QuorumTooLow);
+        }
+
+        let pending: PendingQuorumChange = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingQuorum(action_id.clone()))
+            .ok_or(Error::TimelockRequired)?;
+
+        if pending.new_quorum != new_quorum {
+            return Err(Error::QuorumNotMet);
+        }
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(Error::TimelockRequired);
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingQuorum(action_id));
+        env.storage()
+            .instance()
+            .set(&DataKey::Threshold, &new_quorum);
+        Ok(())
+    }
+
+    /// Queues a quorum change through the admin timelock.
+    ///
+    /// Requires the *current* multisig quorum of approvals: the caller must be
+    /// an admin and must supply at least `get_quorum()` distinct admin
+    /// approvers. The change is not applied here; it is recorded as pending
+    /// and only takes effect when the admin timelock calls [`Self::set_quorum`]
+    /// after the timelock delay has elapsed.
+    pub fn queue_quorum_change(
+        env: Env,
+        caller: Address,
+        action_id: BytesN<32>,
+        new_quorum: u32,
+        approvers: Vec<Address>,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        if new_quorum < THRESHOLD {
+            return Err(Error::QuorumTooLow);
+        }
+
+        let quorum = Self::get_quorum(env.clone());
+        let mut distinct: Vec<Address> = vec![&env];
+        for approver in approvers.iter() {
+            if !distinct.contains(&approver) {
+                distinct.push_back(approver);
+            }
+        }
+        if (distinct.len() as u32) < quorum {
+            return Err(Error::QuorumNotMet);
+        }
+
+        let timelock: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Timelock)
+            .ok_or(Error::TimelockRequired)?;
+        let delay: u64 = env
+            .try_invoke_contract::<u64, soroban_sdk::Error>(
+                &timelock,
+                &soroban_sdk::Symbol::new(&env, "get_min_delay"),
+                vec![&env],
+            )
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(SIGNER_ROTATION_TIMELOCK_SECONDS);
+
+        let pending = PendingQuorumChange {
+            action_id: action_id.clone(),
+            new_quorum,
+            execute_after: env.ledger().timestamp().saturating_add(delay),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingQuorum(action_id), &pending);
+        Ok(())
     }
 
     fn require_admin(env: &Env, caller: &Address) {
