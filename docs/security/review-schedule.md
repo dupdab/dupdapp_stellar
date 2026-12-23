@@ -2,7 +2,7 @@
 
 ## Review cadence
 
-This schedule defines recurring annual security reviews for PCI and access controls, plus quarterly smart contract security reviews. Use the [contract audit checklist](contract-audit-checklist.md) to track each Soroban contract's review status and findings; all entries remain pending until evidence is recorded.
+This schedule defines recurring annual security reviews for PCI and access controls, plus quarterly smart contract security reviews. Use the [contract audit checklist](contract-audit-checklist.md) to track each Soroban contract's review status and findings; all entries remain pending until evidence is recorded. Cross-contract call assumptions are documented in the [cross-contract trust model](cross-contract-trust-model.md).
 
 | Review activity | Frequency | Responsible party | Notes |
 |---|---|---|---|
