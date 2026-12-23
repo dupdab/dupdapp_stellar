@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    AmountTooLow = 24,
 }
 
 #[contracttype]
@@ -135,6 +136,8 @@ pub enum DataKey {
     Reentrancy,
     MaxDisputeWindowLedgers,
     MaxTtlLedgers,
+    /// Admin-configurable minimum deposit amount in stroops (issue #1835).
+    MinDepositAmount,
 }
 
 #[contracttype]
@@ -566,6 +569,29 @@ impl PaymentEscrowContract {
 
     pub fn get_max_payment_amount(env: Env, asset_type: AssetType) -> Option<i128> {
         env.storage().instance().get(&DataKey::MaxPaymentAmount(asset_type))
+    }
+
+    /// Default minimum deposit amount: 1 USDC = 10,000,000 stroops (issue #1835).
+    pub const DEFAULT_MIN_DEPOSIT_AMOUNT: i128 = 10_000_000;
+
+    /// Set the minimum deposit amount in stroops (issue #1835). Admin-only.
+    pub fn set_min_deposit_amount(env: Env, caller: Address, min_amount: i128) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        if min_amount <= 0 {
+            panic!("Min deposit amount must be > 0");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinDepositAmount, &min_amount);
+    }
+
+    /// Return the configured minimum deposit amount, or the default.
+    pub fn get_min_deposit_amount(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinDepositAmount)
+            .unwrap_or(Self::DEFAULT_MIN_DEPOSIT_AMOUNT)
     }
 
     pub fn deposit(
