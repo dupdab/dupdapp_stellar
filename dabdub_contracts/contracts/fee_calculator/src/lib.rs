@@ -84,6 +84,16 @@ pub struct FeeTiersUpdatedEvent {
     pub tiers: Vec<FeeTier>,
 }
 
+/// Emitted whenever the fee tier table is replaced (issue #1769).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeConfigUpdated {
+    pub old_tiers: Vec<FeeTier>,
+    pub new_tiers: Vec<FeeTier>,
+    pub updated_by: Address,
+    pub updated_at: u64,
+}
+
 #[contract]
 pub struct FeeCalculatorContract;
 
@@ -110,13 +120,28 @@ impl FeeCalculatorContract {
         Self::require_admin(&env, &caller);
         let tiers = Self::sort_tiers(tiers);
         Self::validate_tiers(&tiers);
+        let old_tiers: Vec<FeeTier> = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeTiers)
+            .unwrap_or_else(|| Vec::new(&env));
         env.storage().instance().set(&DataKey::FeeTiers, &tiers);
 
         env.events().publish(
             ("FEE", "tiers_updated"),
             FeeTiersUpdatedEvent {
-                admin: caller,
-                tiers,
+                admin: caller.clone(),
+                tiers: tiers.clone(),
+            },
+        );
+
+        env.events().publish(
+            ("FEE", "config_updated"),
+            FeeConfigUpdated {
+                old_tiers,
+                new_tiers: tiers,
+                updated_by: caller,
+                updated_at: env.ledger().timestamp(),
             },
         );
     }

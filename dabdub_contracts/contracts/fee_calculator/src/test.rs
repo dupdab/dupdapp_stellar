@@ -97,6 +97,43 @@ fn test_admin_can_update_fee_tiers() {
 }
 
 #[test]
+fn test_fee_config_updated_event_emitted_on_tier_update() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{symbol_short, IntoVal, TryFromVal};
+
+    let (env, client, admin, _merchant, _settlement_caller) = setup_env();
+    let old_tiers = client.get_fee_tiers();
+
+    let new_tiers = vec![
+        &env,
+        FeeTier {
+            threshold_usdc: 0,
+            fee_bps: 200,
+        },
+        FeeTier {
+            threshold_usdc: 5_000,
+            fee_bps: 80,
+        },
+    ];
+
+    env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
+    client.set_fee_tiers(&admin, &new_tiers);
+
+    let events = env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    assert_eq!(
+        topics,
+        (symbol_short!("FEE"), symbol_short!("config_updated")).into_val(&env)
+    );
+
+    let payload = crate::FeeConfigUpdated::try_from_val(&env, &data).unwrap();
+    assert_eq!(payload.old_tiers, old_tiers);
+    assert_eq!(payload.new_tiers, new_tiers);
+    assert_eq!(payload.updated_by, admin);
+    assert_eq!(payload.updated_at, 1_700_000_000);
+}
+
+#[test]
 fn test_reverse_ordered_tiers_are_sorted_and_applied() {
     let (env, client, admin, merchant, settlement_caller) = setup_env();
 

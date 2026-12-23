@@ -42,24 +42,19 @@ interface DeploymentEvent {
   deployer: string;
   timestamp: string;
 }
+
+interface FeeConfigAuditEntry {
+  event: 'FeeConfigUpdated';
+  old_tiers: unknown;
+  new_tiers: unknown;
+  updated_by: string;
+  updated_at: number;
 }
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
-interface RbacAuditEntry {
-  event: 'RoleAssigned' | 'RoleRevoked';
-  account: string;
-  role: string;
-  actor: string;
-  timestamp: number;
-}
-
-interface DeploymentEvent {
-  contract_name: string;
-  wasm_hash: string;
-  deployer: string;
-  timestamp: string;
-}
+const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
+const FEE_CONFIG_EVENT_TOPIC = 'config_updated';
 
 @Injectable()
 export class SorobanEventsService {
@@ -358,6 +353,7 @@ export class SorobanEventsService {
 
       for (const event of result.events) {
         this.indexRbacAuditEvent(event);
+        this.indexFeeConfigAuditEvent(event);
         await this.recordDeployment(event);
       }
 
@@ -406,6 +402,44 @@ export class SorobanEventsService {
       role,
       actor,
       timestamp,
+    };
+  }
+
+  /**
+   * Indexes fee_calculator `FeeConfigUpdated` events so the fee config audit
+   * trail (old tiers, new tiers, actor, timestamp) is observable off-chain
+   * (issue #1769).
+   */
+  private indexFeeConfigAuditEvent(event: RpcEvent): void {
+    const entry = this.parseFeeConfigAuditEntry(event);
+    if (!entry) return;
+    this.logger.log(
+      `Fee config audit: ${entry.event} updated_by=${entry.updated_by} ` +
+        `updated_at=${entry.updated_at} old_tiers=${JSON.stringify(entry.old_tiers)} ` +
+        `new_tiers=${JSON.stringify(entry.new_tiers)} tx=${event.txHash}`,
+    );
+  }
+
+  private parseFeeConfigAuditEntry(event: RpcEvent): FeeConfigAuditEntry | null {
+    const topics = Array.isArray(event.topic) ? event.topic : [];
+    const names = topics
+      .map((topic) => this.decodeSymbol(topic))
+      .filter((topic): topic is string => topic !== null);
+    if (!names.includes(FEE_CONFIG_EVENT_TOPIC)) return null;
+
+    const value = this.decodeMap(event.value);
+    if (!value) return null;
+
+    const updatedBy = this.decodeAddress(value.updated_by);
+    const updatedAt = this.decodeTimestamp(value.updated_at);
+    if (!updatedBy || updatedAt === null) return null;
+
+    return {
+      event: 'FeeConfigUpdated',
+      old_tiers: value.old_tiers ?? null,
+      new_tiers: value.new_tiers ?? null,
+      updated_by: updatedBy,
+      updated_at: updatedAt,
     };
   }
 
