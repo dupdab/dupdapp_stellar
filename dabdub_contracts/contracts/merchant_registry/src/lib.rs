@@ -124,12 +124,18 @@ const MAX_FEE_BPS: u32 = 1000;
 /// payloads would create oversized ledger entries, so registration rejects them.
 const MAX_METADATA_BYTES: u32 = 1024;
 
+/// Default cap on the number of registered merchants. Bounds registry growth
+/// so the index can never expand without limit.
+const DEFAULT_MAX_MERCHANTS: u32 = 10_000;
+
 /// Errors surfaced by the registry.
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// Merchant metadata exceeded {@link MAX_METADATA_BYTES} (1KB).
     MetadataTooLarge = 1,
+    /// Registration rejected because `max_merchants` has been reached.
+    RegistryFull = 2,
 }
 
 /// Storage keys used by the registry.
@@ -149,6 +155,13 @@ pub enum DataKey {
     /// Each entry is written independently, so registering merchant N does
     /// not touch any prior merchant's entry.
     MerchantAt(u32),
+    /// Admin-configurable cap on the number of registered merchants.
+    MaxMerchants,
+    /// Pending (timelocked) increase of `MaxMerchants`, awaiting execution.
+    PendingMaxMerchants,
+    /// Ledger sequence at which the pending `MaxMerchants` increase may be
+    /// applied.
+    PendingMaxMerchantsApplyLedger,
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +228,18 @@ struct MerchantUpdatedEvent {
     name: String,
 }
 
+#[contracttype]
+struct MaxMerchantsIncreaseScheduledEvent {
+    new_max_merchants: u32,
+    apply_ledger: u32,
+}
+
+#[contracttype]
+struct MaxMerchantsUpdatedEvent {
+    old_max_merchants: u32,
+    new_max_merchants: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Contract
 // ---------------------------------------------------------------------------
@@ -231,6 +256,9 @@ impl MerchantRegistryContract {
     pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::MerchantCount, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxMerchants, &DEFAULT_MAX_MERCHANTS);
     }
 
     // ------------------------------------------------------------------
@@ -324,6 +352,22 @@ impl MerchantRegistryContract {
             panic!("Merchant already registered");
         }
 
+        // Enforce the admin-configurable cap before writing anything, so the
+        // registry can never grow without bound.
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MerchantCount)
+            .unwrap_or(0);
+        let max_merchants: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxMerchants)
+            .unwrap_or(DEFAULT_MAX_MERCHANTS);
+        if count >= max_merchants {
+            panic!("{:?}", Error::RegistryFull);
+        }
+
         let record = MerchantRecord {
             merchant: merchant.clone(),
             name: name.clone(),
@@ -333,14 +377,9 @@ impl MerchantRegistryContract {
         };
         env.storage().persistent().set(&key, &record);
 
-        // Append to the index in O(1): read the scalar count, write the new
-        // address into its own slot, then bump the count. No prior merchant
-        // entry is read or rewritten, and no single value grows with N.
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MerchantCount)
-            .unwrap_or(0);
+        // Append to the index in O(1): write the new address into its own
+        // slot, then bump the count. No prior merchant entry is read or
+        // rewritten, and no single value grows with N.
         env.storage()
             .persistent()
             .set(&DataKey::MerchantAt(count), &merchant.clone());
