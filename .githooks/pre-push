@@ -1,8 +1,76 @@
 #!/usr/bin/env bash
-# Run cargo clippy before every push. Add to your local git config with:
+# Pre-push gate for the contract workspace: builds the WASM for the contracts
+# touched by the push, then runs cargo clippy. Add to your local git config with:
 #   git config core.hooksPath .githooks
+#
+# Fast mode: only contracts changed since origin/main are built, plus any
+# contract that depends on them via a path dependency. Changes outside
+# contracts/ (workspace Cargo.toml/Cargo.lock, test-utils/, ...) or a missing
+# origin/main build every contract.
 set -e
-cd "$(git rev-parse --show-toplevel)/dabdub_contracts"
+
+target=wasm32v1-none
+base=origin/main
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root/dabdub_contracts"
+
+if ! grep -qx "$target" <<<"$(rustup target list --installed)"; then
+  echo "pre-push: Rust target $target is not installed. Run: rustup target add $target" >&2
+  exit 1
+fi
+
+# Contract directories relative to dabdub_contracts/, e.g. " contracts/payment_escrow".
+all_contracts=""
+for dir in contracts/*/; do
+  if [ -f "$dir/Cargo.toml" ]; then
+    all_contracts="$all_contracts ${dir%/}"
+  fi
+done
+
+if ! git rev-parse --verify --quiet "$base" >/dev/null; then
+  echo "pre-push: $base not found; building all contracts."
+  to_build=$all_contracts
+else
+  changed=$(git -C "$repo_root" diff --name-only "$base...HEAD" -- dabdub_contracts | sed 's#^dabdub_contracts/##')
+  if [ -z "$changed" ]; then
+    to_build=""
+  elif grep -qv '^contracts/' <<<"$changed"; then
+    echo "pre-push: workspace-level files changed; building all contracts."
+    to_build=$all_contracts
+  else
+    to_build=$(sed -n 's#^contracts/\([^/]*\)/.*#contracts/\1#p' <<<"$changed" | sort -u | tr '\n' ' ')
+  fi
+fi
+
+# A contract that path-depends on a rebuilt contract must be rebuilt too.
+expanded=" $to_build "
+grew=1
+while [ "$grew" = 1 ]; do
+  grew=0
+  for dir in $all_contracts; do
+    case "$expanded" in *" $dir "*) continue ;; esac
+    for dep in $(sed -n 's#.*path = "\.\./\([^"/]*\)".*#contracts/\1#p' "$dir/Cargo.toml"); do
+      case "$expanded" in *" $dep "*) expanded="$expanded$dir "; grew=1; break ;; esac
+    done
+  done
+done
+
+packages=()
+for dir in $expanded; do
+  [ -f "$dir/Cargo.toml" ] || continue
+  name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -n 1)
+  packages+=(-p "$name")
+done
+
+if [ ${#packages[@]} -eq 0 ]; then
+  echo "pre-push: no contract changes; skipping WASM build."
+else
+  echo "pre-push: building $target WASM for: ${packages[*]}"
+  cargo build --locked --target "$target" --release "${packages[@]}"
+  echo "wasm build: OK"
+fi
+
 echo "Running cargo clippy..."
 cargo clippy -- -D warnings
 echo "clippy: OK"
