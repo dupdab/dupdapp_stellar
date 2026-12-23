@@ -286,6 +286,11 @@ on:
       # Regenerates the machine-readable ABI JSON under docs/abi/ from the
       # built wasm and fails when the committed files drift from the contract
       # source. Keeps the NestJS backend's ABI docs in sync with the Rust code.
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Verify contract ABI docs are up to date
         run: |
           make generate-abi
