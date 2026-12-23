@@ -97,10 +97,33 @@ NODE
   echo "Deployed $name: $contract_id"
 }
 
+# Contracts that must already be deployed before a given contract can be
+# deployed. Mirrors the "Deployment Order" section of
+# docs/deployment_configuration.md.
+declare -A DEPLOY_DEPENDENCIES=(
+  [fee_calculator]="settlement_ledger"
+  [payment_escrow]="merchant_registry"
+)
+
+require_dependencies() {
+  local name="$1"
+  local deps="${DEPLOY_DEPENDENCIES[$name]:-}"
+  [[ -z "$deps" ]] && return 0
+  local dep
+  for dep in $deps; do
+    local dep_var="${dep}_id"
+    if [[ -z "${!dep_var:-}" ]]; then
+      echo "error: cannot deploy $name before $dep (deployment order violation; see docs/deployment_configuration.md)" >&2
+      exit 1
+    fi
+  done
+}
+
 deploy_contract() {
   local name="$1"
   local wasm_name="$2"
   shift 2
+  require_dependencies "$name"
   local wasm="$WASM_DIR/$wasm_name.wasm"
   local output
   if [[ ! -f "$wasm" ]]; then

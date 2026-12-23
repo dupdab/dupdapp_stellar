@@ -2,7 +2,9 @@
 
 extern crate std;
 
-use crate::{AssetType, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus};
+use crate::{
+    AssetType, ContractError, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus,
+};
 use merchant_registry::{MerchantRegistryContract, MerchantRegistryContractClient};
 use proptest::prelude::*;
 use soroban_sdk::{
@@ -759,6 +761,64 @@ fn test_deposit_blocked_when_kyc_not_verified() {
 
     let err = escrow
         .try_deposit(&customer, &payment_id, &merchant, &100_000_000i128, &DEFAULT_PAYMENT_TTL, &AssetType::Usdc)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::MerchantNotApproved);
+}
+
+#[test]
+fn test_deploy_escrow_before_registry_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(10);
+
+    let admin = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let usdc = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let xlm = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let emergency_signers = soroban_sdk::vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let emergency_treasury = Address::generate(&env);
+
+    // A registry address that was never deployed (i.e. escrow deployed before
+    // merchant_registry) must fail with a clear error rather than silently
+    // accepting deposits.
+    let missing_registry = Address::generate(&env);
+    let escrow_id = deploy_escrow(
+        &env,
+        &admin,
+        &xlm,
+        &usdc,
+        Some(missing_registry),
+        &emergency_signers,
+        &emergency_treasury,
+    );
+    let escrow = PaymentEscrowContractClient::new(&env, &escrow_id);
+
+    token::StellarAssetClient::new(&env, &usdc).mint(&customer, &1_000_000_000i128);
+
+    let payment_id = make_id(&env, 44);
+    let err = escrow
+        .try_deposit(
+            &customer,
+            &payment_id,
+            &merchant,
+            &100_000_000i128,
+            &DEFAULT_PAYMENT_TTL,
+            &AssetType::Usdc,
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::MerchantNotApproved);
