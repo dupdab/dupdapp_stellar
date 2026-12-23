@@ -2,7 +2,23 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, Vec};
+use soroban_sdk::{
+    contract, contractclient, contracterror, contractimpl, contracttype, Address, Bytes, BytesN,
+    Env, Vec,
+};
+
+#[contractclient(name = "SettlementLedgerClient")]
+#[allow(dead_code)]
+trait SettlementLedger {
+    fn get_version(env: Env) -> u32;
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// The settlement_ledger version differs from the one pinned at setup.
+    DependencyVersionMismatch = 1,
+}
 
 const MAX_PROOF_DEPTH: u32 = 64;
 
@@ -45,6 +61,10 @@ pub enum DataKey {
     /// ID that will be assigned to the next submitted batch. Absent until the
     /// first submission, which takes ID 0.
     NextBatchId,
+    /// Address of the settlement_ledger contract this contract depends on.
+    SettlementLedger,
+    /// settlement_ledger version recorded when the dependency was configured.
+    SettlementLedgerVersion,
 }
 
 #[contracttype]
@@ -75,6 +95,22 @@ pub struct ReconciliationContract;
 impl ReconciliationContract {
     pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    /// Sets the settlement_ledger dependency and stores its current version.
+    /// Later reconciliation runs fail with `Error::DependencyVersionMismatch`
+    /// if the ledger's version no longer matches the stored one. Calling this
+    /// again re-pins the version after an upgrade has been reviewed.
+    pub fn set_settlement_ledger(env: Env, caller: Address, settlement_ledger: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        let version = SettlementLedgerClient::new(&env, &settlement_ledger).get_version();
+        env.storage()
+            .instance()
+            .set(&DataKey::SettlementLedger, &settlement_ledger);
+        env.storage()
+            .instance()
+            .set(&DataKey::SettlementLedgerVersion, &version);
     }
 
     /// Transfers reconciliation authority to `new_admin`.
@@ -143,9 +179,10 @@ impl ReconciliationContract {
         caller: Address,
         run_id: u32,
         discrepancies_found: u32,
-    ) {
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        Self::check_dependency_version(&env)?;
 
         env.events().publish(
             ("RECONCILIATION", "completed"),
@@ -155,6 +192,7 @@ impl ReconciliationContract {
                 timestamp: env.ledger().timestamp(),
             },
         );
+        Ok(())
     }
 
     /// Verifies `proof` for `payment_id` against the root of batch `batch_id`.
@@ -242,6 +280,22 @@ impl ReconciliationContract {
             .instance()
             .get::<DataKey, u32>(&DataKey::NextBatchId)
             .map(|next| next - 1)
+    }
+
+    /// Errors if the settlement_ledger version differs from the stored one.
+    /// A no-op until `set_settlement_ledger` has been called.
+    fn check_dependency_version(env: &Env) -> Result<(), Error> {
+        let ledger: Option<Address> = env.storage().instance().get(&DataKey::SettlementLedger);
+        let stored: Option<u32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SettlementLedgerVersion);
+        if let (Some(ledger), Some(stored)) = (ledger, stored) {
+            if SettlementLedgerClient::new(env, &ledger).get_version() != stored {
+                return Err(Error::DependencyVersionMismatch);
+            }
+        }
+        Ok(())
     }
 
     fn require_admin(env: &Env, caller: &Address) {
