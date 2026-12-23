@@ -60,6 +60,10 @@ pub enum DataKey {
     Admins,
     Threshold,
     NextProposalId,
+    /// Global monotonic operation counter. Persisted in instance storage so it
+    /// survives contract upgrades and cannot be reset by clearing proposal
+    /// entries, preventing replay of previously used operation ids.
+    OperationCounter,
     Proposal(u64),
     /// Earliest timestamp at which a queued signer-rotation proposal may be
     /// executed. Set when the rotation proposal reaches quorum.
@@ -152,6 +156,44 @@ impl MultisigAdminContract {
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::OperationCounter, &0u64);
+    }
+
+    /// Returns the current value of the global monotonic operation counter.
+    pub fn operation_counter(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::OperationCounter)
+            .unwrap_or(0)
+    }
+
+    /// Allocates the next operation id, enforcing that it is strictly greater
+    /// than the persisted global counter so old ids can never be replayed even
+    /// if proposal storage is reset or the contract is upgraded.
+    fn next_operation_id(env: &Env) -> u64 {
+        let counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OperationCounter)
+            .unwrap_or(0);
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(0);
+        // Require the new id to be strictly greater than the counter's current
+        // value; if proposal ids were reset below the counter, jump past it.
+        let op_id = if next_id > counter { next_id } else { counter };
+        let new_counter = op_id.checked_add(1).expect("operation id overflow");
+        env.storage()
+            .instance()
+            .set(&DataKey::OperationCounter, &new_counter);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextProposalId, &new_counter);
+        op_id
     }
 
     /// Adds a new signer to the configured signer set.
@@ -184,19 +226,7 @@ impl MultisigAdminContract {
             panic!("operation must not be empty");
         }
 
-        let mut next_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextProposalId)
-            .unwrap_or(0);
-        let proposal_id = next_id;
-        // Use checked arithmetic so that exhausting the u64 id space fails
-        // loudly instead of silently reusing an id (which would overwrite an
-        // existing stored Proposal at the same key).
-        next_id = next_id.checked_add(1).expect("proposal id overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::NextProposalId, &next_id);
+        let proposal_id = Self::next_operation_id(&env);
 
         let now = env.ledger().timestamp();
         let mut approvals = vec![&env];
@@ -254,16 +284,7 @@ impl MultisigAdminContract {
             panic!("action_type must not be empty");
         }
 
-        let mut next_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextProposalId)
-            .unwrap_or(0);
-        let proposal_id = next_id;
-        next_id = next_id.checked_add(1).expect("proposal id overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::NextProposalId, &next_id);
+        let proposal_id = Self::next_operation_id(&env);
 
         let now = env.ledger().timestamp();
         let mut approvals = vec![&env];
