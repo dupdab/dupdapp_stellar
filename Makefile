@@ -42,68 +42,35 @@ WASM_SIZE_BUDGET_registry         ?= $(WASM_SIZE_LIMIT)
 # Bare `make` shows help so available commands are discoverable.
 .DEFAULT_GOAL := help
 
-all: build
+all: build ## Build all contracts (alias for build)
 
-help:
+# Print every target documented with a `target: ## Description` comment.
+help: ## Show this help message
 	@echo "Available targets:"
-	@echo "  make build              Build all contracts"
-	@echo "  make test               Run all contract tests"
-	@echo "  make clean              Remove all build artifacts"
-	@echo "  make check-wasm-size    Enforce per-contract WASM size budgets"
-	@echo "  make coverage           Run per-contract coverage and enforce threshold"
-	@echo "  make help               Show this help message"
-	@echo "  make deploy-testnet     Build and deploy all contracts to Stellar testnet"
-	@echo ""
-	@echo "Local dev environment (single command):"
-	@echo "  make dev                Start local Stellar simnet + deploy contracts"
-	@echo "  make dev-down           Stop the local dev environment"
-	@echo ""
-	@echo "Local Soroban testnet targets:"
-	@echo "  make local-testnet-start   Start local Soroban testnet (Docker)"
-	@echo "  make local-testnet-stop    Stop local Soroban testnet"
-	@echo "  make local-testnet-deploy  Deploy contracts to local testnet"
-	@echo ""
-	@echo "Local Stellar simnet targets (stellar-cli):"
-	@echo "  make simnet-start          Start a local Stellar simnet via stellar-cli"
-	@echo "  make simnet-stop           Stop the local Stellar simnet"
-	@echo "  make simnet-fund           Create and fund a local dev identity"
-	@echo "  make simnet-deploy         Deploy contracts to the local simnet"
-	@echo ""
-	@echo "Local observability stack targets:"
-	@echo "  make monitoring            Start Grafana + Loki + Promtail (Docker)"
-	@echo "  make monitoring-stop       Stop the local observability stack"
-	@echo ""
-	@echo "Per-contract build targets:"
-	@$(foreach c,$(CONTRACTS),echo "  make build-$(c)";)
-	@echo ""
-	@echo "Per-contract test targets:"
-	@$(foreach c,$(CONTRACTS),echo "  make test-$(c)";)
-	@echo ""
-	@echo "Per-contract coverage targets:"
-	@$(foreach c,$(CONTRACTS),echo "  make coverage-$(c)";)
+	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z0-9_.-]+:.*## / { printf "  %-24s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-build:
+build: ## Build all contracts
 	cargo build --workspace
 
-test:
+test: ## Run all contract tests
 	cd $(CONTRACTS_DIR) && cargo build --target wasm32v1-none --release -p payment-escrow
 	cargo test --workspace
 
-clean:
+clean: ## Remove all build artifacts
 	cargo clean
 	rm -rf target
 	rm -rf test_snapshots
 
-$(addprefix build-,$(CONTRACTS)): build-%:
+$(addprefix build-,$(CONTRACTS)): build-%: ## Build a single contract (e.g. build-escrow)
 	cargo build -p $*
 
-$(addprefix test-,$(CONTRACTS)): test-%:
+$(addprefix test-,$(CONTRACTS)): test-%: ## Test a single contract (e.g. test-escrow)
 	cargo test -p $*
 
 # Run tarpaulin per contract (not workspace-wide) so a well-tested contract
 # cannot mask a poorly tested one. Fails if any contract is below
 # COVERAGE_THRESHOLD. Writes a per-contract breakdown to COVERAGE_REPORT.
-coverage:
+coverage: ## Run per-contract coverage and enforce threshold
 	@echo "Running per-contract coverage (threshold: $(COVERAGE_THRESHOLD)%)"
 	@printf '| Contract | Coverage | Status |\n' > $(COVERAGE_REPORT); \
 	printf '| --- | --- | --- |\n' >> $(COVERAGE_REPORT); \
@@ -138,46 +105,46 @@ coverage:
 	fi; \
 	echo "All contracts meet the $(COVERAGE_THRESHOLD)% coverage threshold."
 
-coverage-report: coverage
+coverage-report: coverage ## Write the coverage report to COVERAGE_REPORT
 	@echo "Coverage report written to $(COVERAGE_REPORT)"
 
-$(addprefix coverage-,$(CONTRACTS)): coverage-%:
+$(addprefix coverage-,$(CONTRACTS)): coverage-%: ## Run coverage for a single contract (e.g. coverage-escrow)
 	@mkdir -p $(COVERAGE_DIR)
 	cargo tarpaulin --package $* --out Xml --output-dir $(COVERAGE_DIR) --fail-under $(COVERAGE_THRESHOLD)
 
 # Single command to bring up the full local dev environment: start the
 # Stellar simnet container and deploy the contracts to it.
-dev: local-testnet-start local-testnet-deploy
+dev: local-testnet-start local-testnet-deploy ## Start local Stellar simnet + deploy contracts
 	@echo "Local dev environment ready. RPC: http://localhost:8000/soroban/rpc"
 
-dev-down: local-testnet-stop
+dev-down: local-testnet-stop ## Stop the local dev environment
 
-local-testnet-start:
+local-testnet-start: ## Start local Soroban testnet (Docker)
 	docker compose -f docker-compose.dev.yml up -d
 	@echo "Waiting for local Soroban testnet to become healthy..."
 	@until curl -sf http://localhost:8000/soroban/rpc -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' >/dev/null 2>&1; do sleep 2; done
 	@echo "Local Soroban testnet is up at http://localhost:8000/soroban/rpc"
 
-local-testnet-stop:
+local-testnet-stop: ## Stop local Soroban testnet
 	docker compose -f docker-compose.dev.yml down -v
 
-local-testnet-deploy:
+local-testnet-deploy: ## Deploy contracts to local testnet
 	./scripts/deploy-local-testnet.sh
 
 # Local Stellar simnet driven directly by stellar-cli (no Docker required).
 # See README "Local Stellar simnet" for details.
-simnet-start:
+simnet-start: ## Start a local Stellar simnet via stellar-cli
 	stellar network start local
 	@echo "Local simnet running. RPC: http://localhost:8000/soroban/rpc"
 
-simnet-stop:
+simnet-stop: ## Stop the local Stellar simnet
 	stellar network stop local
 
-simnet-fund:
+simnet-fund: ## Create and fund a local dev identity
 	stellar keys generate dev --network local --fund
 	@echo "Funded identity 'dev' on local simnet."
 
-simnet-deploy: build
+simnet-deploy: build ## Deploy contracts to the local simnet
 	@for contract in $(CONTRACTS); do \
 		wasm=$(WASM_DIR)/$$contract.wasm; \
 		if [ ! -f $$wasm ]; then \
@@ -194,21 +161,21 @@ simnet-deploy: build
 
 # Start the local observability stack (Grafana + Loki + Promtail) defined in
 # grafana/docker-compose.yml. Grafana is exposed at http://localhost:3000.
-monitoring:
+monitoring: ## Start Grafana + Loki + Promtail (Docker)
 	docker compose -f grafana/docker-compose.yml up -d
 	@echo "Waiting for Grafana to become healthy..."
 	@until curl -sf http://localhost:3000/api/health >/dev/null 2>&1; do sleep 2; done
 	@echo "Grafana is up at http://localhost:3000 (admin/admin)"
 
-monitoring-stop:
+monitoring-stop: ## Stop the local observability stack
 	docker compose -f grafana/docker-compose.yml down -v
 
-deploy-testnet:
+deploy-testnet: ## Build and deploy all contracts to Stellar testnet
 	./scripts/deploy-testnet.sh
 
 # Run all lint checks in sequence. Stops on the first failure with a clear
 # message identifying which check failed.
-lint:
+lint: ## Run all lint checks (clippy, fmt, audit)
 	@echo "==> [1/3] Running clippy..."
 	@$(MAKE) --no-print-directory lint-clippy || { echo "ERROR: clippy check failed. Run 'cargo clippy --all-targets --all-features -- -D warnings' to see details." >&2; exit 1; }
 	@echo "==> [2/3] Running fmt check..."
@@ -220,7 +187,7 @@ lint:
 # Optimize contract WASMs with wasm-opt. Default level is -Oz (size-optimized);
 # see the README for the Oz vs O3 code-size/execution-cost tradeoff and the
 # benchmark summary printed below.
-build-optimised: build
+build-optimised: build ## Build and optimize contract WASMs with wasm-opt
 	@echo "Running wasm-opt $(WASM_OPT_LEVEL) on all contract WASMs..."
 	@for wasm in $(WASM_DIR)/*.wasm; do \
 		echo "  optimising $$wasm"; \
@@ -240,7 +207,7 @@ build-optimised: build
 # exceeds it, so PR CI fails before a size violation reaches deploy.
 # Contracts over WASM_SIZE_WARN (75% of the budget) emit an early-warning
 # alert without failing the build.
-check-wasm-size: build-optimised
+check-wasm-size: build-optimised ## Enforce per-contract WASM size budgets
 	@status=0; \
 	for contract in $(CONTRACTS); do \
 		wasm=$(WASM_DIR)/$$contract.wasm; \
@@ -265,20 +232,20 @@ check-wasm-size: build-optimised
 	fi; \
 	echo "All contracts within their WASM size budgets."
 
-lint-clippy:
+lint-clippy: ## Run clippy with warnings denied
 	cargo clippy --all-targets --all-features -- -D warnings
 
-lint-fmt:
+lint-fmt: ## Check formatting with rustfmt
 	cargo fmt --all -- --check
 
-lint-audit:
+lint-audit: ## Audit dependencies with cargo-audit
 	cargo audit
 
 # Emit a Markdown table of contract WASM sizes for posting to a PR comment.
 # Columns: contract | current size | previous size | delta.
 # Contracts over 75% of the budget are highlighted yellow; over budget red.
 # Set PREVIOUS_WASM_DIR to a directory of baseline WASMs to compute deltas.
-wasm-size-report: build-optimised
+wasm-size-report: build-optimised ## Emit a Markdown table of contract WASM sizes
 	@echo "Generating WASM size report -> $(WASM_SIZE_REPORT)"
 	@printf '| Contract | Current size | Previous size | Delta |\n' > $(WASM_SIZE_REPORT); \
 	printf '| --- | --- | --- | --- |\n' >> $(WASM_SIZE_REPORT); \
@@ -302,7 +269,7 @@ wasm-size-report: build-optimised
 	done; \
 	cat $(WASM_SIZE_REPORT)
 
-bindings: build
+bindings: build ## Generate TypeScript bindings for all contracts
 	@echo "Generating TypeScript bindings for all contracts..."
 	@mkdir -p $(BINDINGS_DIR)
 	@for contract in $(CONTRACTS); do \
@@ -319,9 +286,9 @@ bindings: build
 	done
 	@echo "Bindings written to $(BINDINGS_DIR)."
 
-integration-test: build
+integration-test: build ## Run the payment lifecycle integration test
 	@echo "Running full payment lifecycle integration test against local testnet..."
 	./scripts/integration-test.sh
 
-verify-deployment:
+verify-deployment: ## Verify a deployment with scripts/verify-deployment.sh
 	bash scripts/verify-deployment.sh
