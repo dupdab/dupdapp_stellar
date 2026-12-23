@@ -141,13 +141,13 @@ jobs:
           deploy_contract slippage_protection   wasm/slippage_protection.wasm
           deploy_contract stellar_confirmations wasm/stellar_confirmations.wasm
           deploy_contract payment_request       wasm/payment_request.wasm
-          deploy_contract merchant_registry     wasm/merchant_registry.wasm
           deploy_contract batch_payments        wasm/batch_payments.wasm
           deploy_contract fee_calculator         wasm/fee_calculator.wasm
 
           # --- with constructor ----------------------------------------------
           deploy_contract admin_auth wasm/admin_auth.wasm -- "$DEPLOY_ADMIN"
           deploy_contract admin_timelock wasm/admin_timelock.wasm -- "$DEPLOY_ADMIN"
+          deploy_contract merchant_registry wasm/merchant_registry.wasm -- "$DEPLOY_ADMIN" "$XLM_TOKEN"
           deploy_contract rbac_access wasm/rbac_access.wasm -- "$RBAC_SUPER_ADMIN"
           deploy_contract multisig_admin wasm/multisig_admin.wasm -- \
             "$MULTISIG_ADMIN_1" "$MULTISIG_ADMIN_2" "$MULTISIG_ADMIN_3"
