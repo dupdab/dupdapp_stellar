@@ -11,6 +11,10 @@ const MAX_POOLS: u32 = 100;
 // Issue #1085: Default AMM depth threshold (10% impact) in basis points.
 const DEFAULT_DEPTH_THRESHOLD_BPS: u32 = 1000;
 
+// Issue #1869: Largest input amount for which `amount * fee_bps` cannot overflow
+// i128 (fee_bps <= 10_000). Amounts above this are rejected before the multiply.
+const MAX_AMOUNT_FOR_FEE: i128 = i128::MAX / 10_000;
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -384,6 +388,10 @@ impl LiquidityRouter {
         }
         if fee_bps > 10_000 {
             panic!("invalid fee");
+        }
+        // Issue #1869: Reject amounts whose fee multiplication would overflow.
+        if amount_in > MAX_AMOUNT_FOR_FEE {
+            panic!("amount too large");
         }
 
         // Issue #1232: Deduct the fee from the input before the swap executes.
