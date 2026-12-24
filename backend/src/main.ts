@@ -28,6 +28,19 @@ export const contractErrorsTotal = new Counter({
   registers: [metricsRegistry],
 });
 
+export const xlmRateFetchDurationSeconds = new Histogram({
+  name: 'xlm_rate_fetch_duration_seconds',
+  help: 'XLM/USD rate fetch latency in seconds',
+  registers: [metricsRegistry],
+});
+
+export const xlmRateFetchErrorsTotal = new Counter({
+  name: 'xlm_rate_fetch_errors_total',
+  help: 'Total number of XLM/USD rate fetch errors',
+  labelNames: ['error_type'] as const,
+  registers: [metricsRegistry],
+});
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 

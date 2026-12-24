@@ -46,6 +46,8 @@ interface DeploymentEvent {
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
+// `upgrade_applied` is emitted by payment_escrow when a scheduled WASM upgrade is applied.
+const UPGRADE_EVENT_NAMES = new Set(['ContractUpgraded', 'upgrade_applied']);
 interface RbacAuditEntry {
   event: 'RoleAssigned' | 'RoleRevoked';
   account: string;
@@ -80,6 +82,9 @@ export class SorobanEventsService {
 
   // Observability: contract deployment counters (issue #1591).
   private deploymentCount = 0;
+
+  // Observability: contract upgrade counter (issue #1850). Drives the Grafana upgrade alert.
+  private upgradeCount = 0;
 
   private readonly registry = new Registry();
 
@@ -190,6 +195,9 @@ export class SorobanEventsService {
       '# HELP contract_deployments_total Total number of captured contract deployment events.',
       '# TYPE contract_deployments_total counter',
       `contract_deployments_total ${this.deploymentCount}`,
+      '# HELP contract_upgrades_total Total number of captured contract upgrade events.',
+      '# TYPE contract_upgrades_total counter',
+      `contract_upgrades_total ${this.upgradeCount}`,
     );
     return lines.join('\n');
   }
@@ -227,6 +235,41 @@ export class SorobanEventsService {
     if (this.network === 'mainnet' || this.network === 'public') {
       await this.alertAdmin(deployment, event);
     }
+  }
+
+  /**
+   * Captures a contract upgrade event on any network (issue #1850).
+   * Every upgrade is treated as critical: it can change the code controlling escrowed funds.
+   */
+  private async recordUpgrade(event: RpcEvent): Promise<void> {
+    if (!this.isUpgradeEvent(event)) return;
+
+    this.upgradeCount += 1;
+    const message =
+      `Contract upgrade applied on ${this.network}: contract ${event.contractId} ` +
+      `[tx ${event.txHash}, ledger ${event.ledger}]`;
+    this.logger.warn(`ADMIN ALERT: ${message}`);
+
+    await this.postAdminWebhook(
+      {
+        severity: 'critical',
+        event: 'contract_upgraded',
+        network: this.network,
+        contract_id: event.contractId,
+        ledger: event.ledger,
+        tx_hash: event.txHash,
+        message,
+      },
+      'Admin upgrade alert',
+    );
+  }
+
+  private isUpgradeEvent(event: RpcEvent): boolean {
+    const topics = Array.isArray(event.topic) ? event.topic : [];
+    return topics.some((topic) => {
+      const name = this.decodeSymbol(topic);
+      return name !== null && UPGRADE_EVENT_NAMES.has(name);
+    });
   }
 
   private parseDeployment(event: RpcEvent): DeploymentEvent | null {
@@ -270,31 +313,38 @@ export class SorobanEventsService {
       `[tx ${event.txHash}, ledger ${event.ledger}]`;
     this.logger.warn(`ADMIN ALERT: ${message}`);
 
+    await this.postAdminWebhook(
+      {
+        severity: 'critical',
+        event: 'contract_deployed',
+        network: this.network,
+        contract_name: deployment.contract_name,
+        wasm_hash: deployment.wasm_hash,
+        deployer: deployment.deployer,
+        timestamp: deployment.timestamp,
+        contract_id: event.contractId,
+        ledger: event.ledger,
+        tx_hash: event.txHash,
+        message,
+      },
+      'Admin deployment alert',
+    );
+  }
+
+  private async postAdminWebhook(body: Record<string, unknown>, label: string): Promise<void> {
     if (!this.adminAlertWebhookUrl) return;
     try {
       const response = await fetch(this.adminAlertWebhookUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          severity: 'critical',
-          event: 'contract_deployed',
-          network: this.network,
-          contract_name: deployment.contract_name,
-          wasm_hash: deployment.wasm_hash,
-          deployer: deployment.deployer,
-          timestamp: deployment.timestamp,
-          contract_id: event.contractId,
-          ledger: event.ledger,
-          tx_hash: event.txHash,
-          message,
-        }),
+        body: JSON.stringify(body),
       });
       if (!response.ok) {
-        this.logger.error(`Admin deployment alert failed: HTTP ${response.status}`);
+        this.logger.error(`${label} failed: HTTP ${response.status}`);
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Admin deployment alert failed: ${detail}`);
+      this.logger.error(`${label} failed: ${detail}`);
     }
   }
 
@@ -359,6 +409,7 @@ export class SorobanEventsService {
       for (const event of result.events) {
         this.indexRbacAuditEvent(event);
         await this.recordDeployment(event);
+        await this.recordUpgrade(event);
       }
 
       const nextCursor = result.events[result.events.length - 1].pagingToken;

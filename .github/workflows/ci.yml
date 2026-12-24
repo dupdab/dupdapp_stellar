@@ -1,5 +1,10 @@
 name: CI
 
+# Runners are pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
+# moves "latest" to newer images, which can change preinstalled tools and
+# library versions and break the build without any repo change. Review the pin
+# annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
+
 on:
   push:
     branches: [main]
@@ -18,7 +23,7 @@ on:
 
   integration-tests:
     name: Integration tests (payment_escrow + mer
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: dabdub_contracts
@@ -33,7 +38,7 @@ on:
 
   integration-tests:
     name: Integration tests (payment_escrow + merchant_registry)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Clarinet
@@ -45,7 +50,7 @@ on:
 
   batch-payments-benchmark:
     name: batch_payments instruction benchmark
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -82,7 +87,7 @@ on:
         working-directory: dabdub_contracts
         run: |
           cargo test -p batch_payments benchmark_max_batch_instruction_usage -- --nocapture --exact
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -98,7 +103,7 @@ on:
   # `always()` so test contracts are removed even when deploy or tests fail.
   testnet-integration:
     name: Testnet integration tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     env:
       STELLAR_NETWORK: testnet
@@ -323,9 +328,33 @@ on:
             exit 1
           fi
 
+  # Scans the full git history for committed secrets (Stellar secret keys, API
+  # keys, private keys) with gitleaks on every push and pull request. Any
+  # detected leak fails the job. Suppressions live in .gitleaksrc at the repo
+  # root. fetch-depth: 0 is required so history is scanned, not only HEAD.
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.18.4"
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+
+      - name: Run gitleaks
+        run: gitleaks detect --source . --config .gitleaksrc --redact --verbose --exit-code 1
+
   cargo-audit:
     name: Cargo audit (Rust dependency vulnerabilities)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -416,7 +445,7 @@ on:
   # visible during review instead of only at deploy time. Fails the PR when any
   # contract exceeds its per-contract budget defined in the Makefile.
   wasm-size-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
