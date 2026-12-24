@@ -295,6 +295,30 @@ on:
             exit 1
           fi
 
+  # Scans the full git history for committed secrets (Stellar secret keys, API
+  # keys, private keys) with gitleaks on every push and pull request. Any
+  # detected leak fails the job. Suppressions live in .gitleaksrc at the repo
+  # root. fetch-depth: 0 is required so history is scanned, not only HEAD.
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.18.4"
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+
+      - name: Run gitleaks
+        run: gitleaks detect --source . --config .gitleaksrc --redact --verbose --exit-code 1
+
   cargo-audit:
     name: Cargo audit (Rust dependency vulnerabilities)
     runs-on: ubuntu-latest
