@@ -191,6 +191,59 @@ jobs:
           retention-days: 1
 
       # ------------------------------------------------------------------
+      # Post-deploy smoke test (issue #1846). Calls the read-only get_version()
+      # entry point on each deployed contract that exposes it and fails the
+      # job on any error or unexpected version. Runs before the manifest is
+      # written, so a failed smoke test never records a known-good manifest.
+      # Contracts without a version getter are not checked here.
+      # ------------------------------------------------------------------
+      - name: Smoke test deployed contracts
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1091
+          source deployed-contracts.env
+          set +a
+          # Every contract below initialises its version to 1 in its constructor
+          # (or init), so a fresh deploy must report exactly this value.
+          EXPECTED_VERSION=1
+          SMOKE_CONTRACTS="admin_auth admin_timelock payment_escrow"
+          failed=0
+          err_file=$(mktemp)
+          for name in $SMOKE_CONTRACTS; do
+            var="${name}_id"
+            id="${!var:-}"
+            if [ -z "$id" ]; then
+              echo "::error::Smoke test: no deployed ID recorded for $name"
+              failed=1
+              continue
+            fi
+            # --network matches the network used by deploy_contract above.
+            if ! got=$(stellar contract invoke \
+              --id "$id" \
+              --source deployer \
+              --network testnet \
+              --send=no \
+              -- get_version 2>"$err_file"); then
+              echo "::error::Smoke test: get_version() failed for $name ($id): $(cat "$err_file")"
+              failed=1
+              continue
+            fi
+            got=$(printf '%s' "$got" | tail -1 | tr -d '[:space:]"')
+            if [ "$got" != "$EXPECTED_VERSION" ]; then
+              echo "::error::Smoke test: $name ($id) reported version '$got', expected '$EXPECTED_VERSION'"
+              failed=1
+              continue
+            fi
+            echo "Smoke test passed: $name ($id) version $got"
+          done
+          rm -f "$err_file"
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Post-deploy smoke test failed; do not promote this deploy"
+            exit 1
+          fi
+
+      # ------------------------------------------------------------------
       # Record the deployed WASM hashes in a deploy manifest. This is the
       # known-good set used by the rollback procedure documented at the top
       # of this file. It is only written after a fully successful deploy, so
