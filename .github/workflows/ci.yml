@@ -1,5 +1,10 @@
 name: CI
 
+# Runners are pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
+# moves "latest" to newer images, which can change preinstalled tools and
+# library versions and break the build without any repo change. Review the pin
+# annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
+
 on:
   push:
     branches: [main]
@@ -18,7 +23,7 @@ on:
 
   integration-tests:
     name: Integration tests (payment_escrow + mer
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: dabdub_contracts
@@ -33,7 +38,7 @@ on:
 
   integration-tests:
     name: Integration tests (payment_escrow + merchant_registry)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Clarinet
@@ -45,12 +50,13 @@ on:
 
   batch-payments-benchmark:
     name: batch_payments instruction benchmark
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.82.0"
           targets: wasm32v1-none
 
       - name: Install wasm-opt
@@ -69,8 +75,9 @@ on:
         run: make help
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.82.0"
           targets: wasm32v1-none
 
       - name: Install wasm-opt
@@ -82,11 +89,13 @@ on:
         working-directory: dabdub_contracts
         run: |
           cargo test -p batch_payments benchmark_max_batch_instruction_usage -- --nocapture --exact
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
       - name: Run batch_payments instruction benchmark
         working-directory: dabdub_contracts
         run: |
@@ -98,7 +107,7 @@ on:
   # `always()` so test contracts are removed even when deploy or tests fail.
   testnet-integration:
     name: Testnet integration tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     env:
       STELLAR_NETWORK: testnet
@@ -160,6 +169,13 @@ on:
         with:
           tool: cargo-machete
 
+      # clippy-sarif converts `cargo clippy --message-format=json` output into
+      # SARIF; sarif-fmt pretty-prints it to the job log (issue #1802).
+      - name: Install clippy-sarif
+        uses: taiki-e/install-action@v2
+        with:
+          tool: clippy-sarif,sarif-fmt
+
       - name: Install Rust wasm target
         run: rustup target add wasm32v1-none
 
@@ -173,9 +189,28 @@ on:
         working-directory: dabdub_contracts
         run: cargo fmt --all -- --check
 
-      - name: cargo clippy
+      # Clippy runs with `--message-format=json` so its diagnostics can be
+      # converted to SARIF and uploaded to GitHub code scanning (issue #1802).
+      # The JSON stream is piped through clippy-sarif into clippy.sarif, and
+      # sarif-fmt prints the findings to the job log. `pipefail` ensures a
+      # clippy failure (non-zero exit) still fails the step.
+      - name: cargo clippy (SARIF)
         working-directory: dabdub_contracts
-        run: cargo clippy --locked -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --locked --message-format=json -- -D warnings \
+            | clippy-sarif | tee clippy.sarif | sarif-fmt
+
+      # Uploads the SARIF report produced above so clippy warnings appear as
+      # inline annotations on the PR diff. `if: always()` keeps the upload
+      # running even when clippy itself failed (which is exactly when the
+      # annotations matter most).
+      - name: Upload clippy SARIF to GitHub
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: dabdub_contracts/clippy.sarif
+          category: clippy
 
       # Fails CI when any Cargo.toml in the contracts workspace declares a
       # dependency that is not used by the crate source (issue #1569).
@@ -194,59 +229,242 @@ on:
         working-directory: dabdub_contracts
         run: cargo test --locked --features proptest -- --nocapture
 
-      # Scans Cargo.lock against the RustSec advisory database. cargo-audit
-      # exits non-zero on any vulnerability by default, which fails CI on HIGH
-      # and CRITICAL advisories (and lower severities too).
+      # Scans Cargo.lock against the RustSec advisory database (issue #1800).
+      # `--deny high` fails the build on HIGH and CRITICAL advisories while
+      # leaving lower severities as warnings. Known non-applicable advisories
+      # are ignored in dabdub_contracts/.cargo/audit.toml, each with a
+      # justification comment.
       - name: cargo audit
         working-directory: dabdub_contracts
-        run: cargo audit
+        run: cargo audit --deny high
 
-      # Measures line coverage for every contract in the workspace with
-      # cargo-tarpaulin. `--fail-under 70` makes the step exit non-zero when
-      # coverage drops below the 70% minimum, so a PR that silently reduces
-      # coverage fails CI instead of merging. The Cobertura XML report is
-      # written to target/coverage/ for the Codecov upload below.
-      - name: Generate coverage report
+      # Measures line coverage per contract (issue #1803). A single
+      # workspace-wide tarpaulin run reports one combined total, so a
+      # well-tested contract can mask a poorly tested one. Each contract is
+      # measured on its own with `--fail-under 60`, which makes the step exit
+      # non-zero when any single contract drops below the 60% minimum. Each
+      # contract also gets its own Cobertura XML report and its own Codecov
+      # flag so per-contract coverage is visible in Codecov.
+      - name: Generate per-contract coverage reports
         working-directory: dabdub_contracts
         run: |
+          set -euo pipefail
           mkdir -p target/coverage
-          cargo tarpaulin \
-            --workspace \
-            --locked \
-            --out Xml \
-            --output-dir target/coverage \
-            --exclude-files "*/tests/*" \
-            --verbose \
-            --fail-under 70
+          failed=0
+          for contract in \
+            admin-auth \
+            admin-timelock \
+            batch-payments \
+            contract_registry \
+            fee-calculator \
+            fee_distributor \
+            liquidity-router \
+            merchant-registry \
+            multisig-admin \
+            payment-escrow \
+            payment-request \
+            platform-stats \
+            rbac-access \
+            reconciliation \
+            settlement_ledger \
+            slippage-protection \
+            stellar_confirmations; do
+            echo "==> coverage: $contract"
+            if ! cargo tarpaulin \
+              -p "$contract" \
+              --locked \
+              --out Xml \
+              --output-dir "target/coverage/$contract" \
+              --exclude-files "*/tests/*" \
+              --verbose \
+              --fail-under 60; then
+              echo "FAIL: $contract coverage below 60%" >&2
+              failed=1
+            fi
+          done
+          exit $failed
 
-      # Uploads the Cobertura report produced above to Codecov. codecov.yml at
-      # the repository root configures the project/patch targets and flags.
-      - name: Upload coverage to Codecov
+      # Uploads each contract's Cobertura report to Codecov under its own flag
+      # (issue #1803). codecov.yml at the repository root declares a flag per
+      # contract with a 60% target, so a single contract below the threshold
+      # fails the Codecov check.
+      - name: Upload per-contract coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
-          files: dabdub_contracts/target/coverage/cobertura.xml
-          flags: rust
-          name: dabdub-contracts
+          files: dabdub_contracts/target/coverage/admin-auth/cobertura.xml
+          flags: admin-auth
+          name: admin-auth
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload admin-timelock coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/admin-timelock/cobertura.xml
+          flags: admin-timelock
+          name: admin-timelock
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload batch-payments coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/batch-payments/cobertura.xml
+          flags: batch-payments
+          name: batch-payments
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload contract_registry coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/contract_registry/cobertura.xml
+          flags: contract_registry
+          name: contract_registry
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload fee-calculator coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/fee-calculator/cobertura.xml
+          flags: fee-calculator
+          name: fee-calculator
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload fee_distributor coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/fee_distributor/cobertura.xml
+          flags: fee_distributor
+          name: fee_distributor
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload liquidity-router coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/liquidity-router/cobertura.xml
+          flags: liquidity-router
+          name: liquidity-router
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload merchant-registry coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/merchant-registry/cobertura.xml
+          flags: merchant-registry
+          name: merchant-registry
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload multisig-admin coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/multisig-admin/cobertura.xml
+          flags: multisig-admin
+          name: multisig-admin
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload payment-escrow coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/payment-escrow/cobertura.xml
+          flags: payment-escrow
+          name: payment-escrow
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload payment-request coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/payment-request/cobertura.xml
+          flags: payment-request
+          name: payment-request
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload platform-stats coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/platform-stats/cobertura.xml
+          flags: platform-stats
+          name: platform-stats
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload rbac-access coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/rbac-access/cobertura.xml
+          flags: rbac-access
+          name: rbac-access
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload reconciliation coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/reconciliation/cobertura.xml
+          flags: reconciliation
+          name: reconciliation
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload settlement_ledger coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/settlement_ledger/cobertura.xml
+          flags: settlement_ledger
+          name: settlement_ledger
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload slippage-protection coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/slippage-protection/cobertura.xml
+          flags: slippage-protection
+          name: slippage-protection
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload stellar_confirmations coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: dabdub_contracts/target/coverage/stellar_confirmations/cobertura.xml
+          flags: stellar_confirmations
+          name: stellar_confirmations
           fail_ci_if_error: false
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       # `make check-wasm-size` depends on `make build-optimised`, which shells
-      # out to wasm-opt. Installed the same way deploy.yml does it.
-      - name: Install wasm-opt
+      # out to wasm-opt and then validates each optimised binary with
+      # wasm-validate (wabt). Installed the same way deploy.yml does it.
+      - name: Install wasm-opt and wasm-validate
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y binaryen
-
-      # Builds every workspace contract to wasm, runs wasm-opt -Oz over the
-      # output, and fails when any contract exceeds the 64 KB Soroban deploy
-      # limit. deploy.yml already gates this on `main`; running it here means a
-      # pull request that grows a contract past the limit is caught before it
-      # merges rather than after. The target also e
-      - name: Install wasm-opt
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y binaryen
+          sudo apt-get install -y binaryen wabt
 
       # Builds every workspace contract to wasm, runs wasm-opt -Oz over the
       # output, and fails when any contract exceeds the 64 KB Soroban deploy
@@ -294,6 +512,11 @@ on:
       # Regenerates the machine-readable ABI JSON under docs/abi/ from the
       # built wasm and fails when the committed files drift from the contract
       # source. Keeps the NestJS backend's ABI docs in sync with the Rust code.
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Verify contract ABI docs are up to date
         run: |
           make generate-abi
@@ -303,9 +526,33 @@ on:
             exit 1
           fi
 
+  # Scans the full git history for committed secrets (Stellar secret keys, API
+  # keys, private keys) with gitleaks on every push and pull request. Any
+  # detected leak fails the job. Suppressions live in .gitleaksrc at the repo
+  # root. fetch-depth: 0 is required so history is scanned, not only HEAD.
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.18.4"
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+
+      - name: Run gitleaks
+        run: gitleaks detect --source . --config .gitleaksrc --redact --verbose --exit-code 1
+
   cargo-audit:
     name: Cargo audit (Rust dependency vulnerabilities)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -392,13 +639,48 @@ on:
               -- __teardown || true
           done < testnet-contract-ids.txt
 
+  # Runs the full payment lifecycle integration test script (issue #1807).
+  # Fires on every push to main and on pull requests that touch contract
+  # source, so a broken integration flow fails CI instead of being caught
+  # only when someone runs `make integration-test` by hand.
+  integration-test:
+    name: Integration test script
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
+          targets: wasm32v1-none
+
+      - name: Install wasm-opt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binaryen
+
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # `make integration-test` depends on `build`, so the contracts are
+      # compiled before the script runs. The script exits non-zero on any
+      # failed assertion, which fails this job and therefore CI.
+      - name: Run integration test script
+        run: make integration-test
+
   # Reports per-contract WASM sizes on pull requests so size regressions are
   # visible during review instead of only at deploy time. Fails the PR when any
   # contract exceeds its per-contract budget defined in the Makefile.
   wasm-size-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
 

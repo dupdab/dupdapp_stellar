@@ -20,6 +20,13 @@ the integer-truncated proportional amount; the final recipient receives the
 remainder so no funds remain in the distributor due to rounding. Distribution
 is atomic: any failed token transfer reverts the entire invocation.
 
+If the fee contract's balance is insufficient for the full distribution, the
+invocation panics and every transfer made within it is reverted. This includes
+the initial pull from the caller and any payouts already sent to earlier
+recipients. No `FeeDistributed` events are retained and no partial distribution
+state is written to storage. Callers receive the failure as an error and may
+retry with a sufficient balance.
+
 Only the configured `allowed_caller` can distribute fees. The caller must
 authorize the call and have sufficient token balance; `distribute` transfers
 funds from that caller, not from a pooled account.

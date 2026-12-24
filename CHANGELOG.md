@@ -31,7 +31,19 @@ Each entry records:
 ### Added
 
 - `CHANGELOG.md` tracking contract version history (this file).
-- _Nothing yet._
+- `docs/security/key-management.md` — admin Stellar keypair storage, hardware
+  wallet usage, offline signing, key ceremony, emergency rotation, and timelock
+  bypass guidance (#1821).
+- `dabdub_contracts/rust-toolchain.toml` pinning the Rust toolchain to 1.82.0;
+  CI workflows use the pinned version and Dependabot bumps it (#1805).
+
+## [Unreleased]
+
+### Added
+
+- CI now runs `cargo audit --deny high` so HIGH/CRITICAL RustSec advisories
+  fail the build; known non-applicable advisories are documented in
+  `dabdub_contracts/.cargo/audit.toml` (#1800).
 
 ### Changed
 
