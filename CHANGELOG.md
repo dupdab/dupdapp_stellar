@@ -29,6 +29,7 @@ Each entry records:
 ## [Unreleased]
 
 ### Added
+
 - `CHANGELOG.md` tracking contract version history (this file).
 - `docs/security/key-management.md` — admin Stellar keypair storage, hardware
   wallet usage, offline signing, key ceremony, emergency rotation, and timelock
@@ -46,7 +47,9 @@ Each entry records:
 
 ### Changed
 
-- _Nothing yet._
+- Integration tests now run serially (`--test-threads 1`) because they share
+  mutable testnet contract state; the approach is documented in
+  `scripts/integration-test.sh` (#1829).
 
 ### Breaking changes
 
@@ -106,4 +109,7 @@ same pull request. Follow this process:
    with the release date, and update the comparison links at the bottom.
 
 Reviewers should block a contract-changing PR that does not update this file.
+
+[Unreleased]: https://github.com/dupdab/dupdapp_stellar/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dupdab/dupdapp_stellar/releases/tag/v0.1.0
 

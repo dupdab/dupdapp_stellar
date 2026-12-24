@@ -128,9 +128,11 @@ on:
           targets: wasm32v1-none
           components: rustfmt, clippy
 
+      # Fails CI on any formatting violation (issue #1828). Run
+      # `cargo fmt --all` from dabdub_contracts/ to fix locally.
       - name: Check Rust formatting
         working-directory: dabdub_contracts
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       # Cache the cargo registry (downloaded crate sources) and the workspace
       # target directory so dependencies are not re-downloaded and recompiled
@@ -181,6 +183,12 @@ on:
       # the repository root, so every cargo invocation has to run from there.
       # `--locked` makes builds fail if Cargo.lock is missing or out of date,
       # guaranteeing reproducible dependency resolution across machines.
+      # Fails CI on any formatting violation (issue #1828). Run
+      # `cargo fmt --all` from dabdub_contracts/ to fix locally.
+      - name: cargo fmt
+        working-directory: dabdub_contracts
+        run: cargo fmt --all -- --check
+
       # Clippy runs with `--message-format=json` so its diagnostics can be
       # converted to SARIF and uploaded to GitHub code scanning (issue #1802).
       # The JSON stream is piped through clippy-sarif into clippy.sarif, and
@@ -609,7 +617,7 @@ on:
           cargo test --manifest-path dabdub_contracts/Cargo.toml \
             --features testnet-integration \
             --test testnet_integration \
-            -- --nocapture
+            -- --nocapture --test-threads 1
 
       # Removes the test contracts deployed above. Runs even when deploy or the
       # integration suite failed so testnet is not left with orphan contracts.

@@ -626,7 +626,8 @@ jobs:
           # shellcheck disable=SC1091
           source "$CONTRACT_IDS_FILE"
           set +a
-          cargo test --test testnet_integration -- --nocapture
+          # Serial run: the tests share deployed testnet contract state (#1829).
+          cargo test --test testnet_integration -- --nocapture --test-threads 1
 
   # -----------------------------------------------------------------------
   # Tear down the test contracts deployed for this run. Runs even when the
