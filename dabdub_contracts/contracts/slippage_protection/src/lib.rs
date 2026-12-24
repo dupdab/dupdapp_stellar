@@ -2,11 +2,19 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100; // 1%
-const DEFAULT_TWAP_WINDOW: u32 = 10; // ledgers
+const MIN_TWAP_WINDOW: u32 = 12; // ledgers (~1 minute at 5s/ledger)
+const DEFAULT_TWAP_WINDOW: u32 = 12; // ledgers
 const MAX_TWAP_WINDOW: u32 = 1_000; // ledgers
+
+#[contracterror]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    SlippageTooLow = 1,
+    TwapWindowTooShort = 2,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -33,6 +41,12 @@ struct SlippageExceededEvent {
 }
 
 #[contracttype]
+struct SlippageNearLimitEvent {
+    actual_slippage_bps: u32,
+    limit_bps: u32,
+}
+
+#[contracttype]
 struct MaxSlippageUpdatedEvent {
     old_bps: u32,
     new_bps: u32,
@@ -50,6 +64,27 @@ struct PairMaxSlippageUpdatedEvent {
 struct TwapWindowUpdatedEvent {
     old_window: u32,
     new_window: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct SlippageConfig {
+    pub max_slippage_bps: u32,
+    pub twap_window: u32,
+}
+
+#[contracttype]
+struct SlippageConfigUpdatedEvent {
+    old_config: SlippageConfig,
+    new_config: SlippageConfig,
+    updated_by: Address,
+    updated_at: u32,
+}
+
+#[contracttype]
+struct ConfigQueriedEvent {
+    caller: Address,
+    config_key: Symbol,
 }
 
 #[contract]
@@ -72,6 +107,43 @@ impl SlippageProtectionContract {
     pub fn check_slippage(env: Env, expected: i128, actual: i128) {
         let max_bps = Self::global_max_slippage(&env);
         Self::assert_within_tolerance(&env, expected, actual, max_bps);
+    }
+
+    /// Slippage check that accounts for a platform fee taken from the
+    /// converted output. `actual` is the gross (pre-fee) rate; the fee is
+    /// deducted to obtain the net rate, and slippage is measured on that net
+    /// amount. A fee therefore never counts towards the slippage budget.
+    pub fn check_slippage_with_fee(
+        env: Env,
+        expected: i128,
+        actual: i128,
+        fee_bps: u32,
+    ) {
+        if fee_bps > 10_000 {
+            panic!("fee_bps must be <= 10000");
+        }
+        let max_bps = Self::global_max_slippage(&env);
+        let net_actual = Self::net_after_fee(actual, fee_bps);
+        Self::assert_within_tolerance(&env, expected, net_actual, max_bps);
+    }
+
+    /// Same as `check_slippage_with_fee`, but uses the per-pair override for
+    /// (asset_a, asset_b) when one has been set, falling back to the global
+    /// `MaxSlippageBps` otherwise.
+    pub fn check_slippage_for_pair_with_fee(
+        env: Env,
+        asset_a: soroban_sdk::Address,
+        asset_b: soroban_sdk::Address,
+        expected: i128,
+        actual: i128,
+        fee_bps: u32,
+    ) {
+        if fee_bps > 10_000 {
+            panic!("fee_bps must be <= 10000");
+        }
+        let max_bps = Self::pair_max_slippage(&env, &asset_a, &asset_b);
+        let net_actual = Self::net_after_fee(actual, fee_bps);
+        Self::assert_within_tolerance(&env, expected, net_actual, max_bps);
     }
 
     /// Same as `check_slippage`, but uses the per-pair override for
@@ -147,14 +219,22 @@ impl SlippageProtectionContract {
     }
 
     /// Admin: update the maximum allowed slippage in basis points.
-    pub fn set_max_slippage(env: Env, caller: soroban_sdk::Address, bps: u32) {
+    pub fn set_max_slippage(
+        env: Env,
+        caller: soroban_sdk::Address,
+        bps: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
 
         let old_bps = Self::global_max_slippage(&env);
+        let old_config = Self::config(&env);
         env.storage().instance().set(&DataKey::MaxSlippageBps, &bps);
 
         env.events().publish(
@@ -164,6 +244,8 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+        Self::emit_config_updated(&env, old_config, &caller);
+        Ok(())
     }
 
     /// Admin: set a per-pair override for the maximum allowed slippage in
@@ -175,9 +257,12 @@ impl SlippageProtectionContract {
         asset_a: soroban_sdk::Address,
         asset_b: soroban_sdk::Address,
         bps: u32,
-    ) {
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
@@ -197,18 +282,29 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+        Ok(())
     }
 
     /// Admin: set the TWAP window (in ledgers) used for slippage reference
-    /// prices. Must be between 1 and MAX_TWAP_WINDOW ledgers.
-    pub fn set_twap_window(env: Env, caller: soroban_sdk::Address, window: u32) {
+    /// prices. Must be between MIN_TWAP_WINDOW and MAX_TWAP_WINDOW ledgers.
+    /// A window shorter than MIN_TWAP_WINDOW degenerates to a spot price and
+    /// is rejected with `Error::TwapWindowTooShort`.
+    pub fn set_twap_window(
+        env: Env,
+        caller: soroban_sdk::Address,
+        window: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
-        if window == 0 || window > MAX_TWAP_WINDOW {
+        if window < MIN_TWAP_WINDOW {
+            return Err(Error::TwapWindowTooShort);
+        }
+        if window > MAX_TWAP_WINDOW {
             panic!("window out of bounds");
         }
 
         let old_window = Self::twap_window(&env);
+        let old_config = Self::config(&env);
         env.storage().instance().set(&DataKey::TwapWindow, &window);
 
         env.events().publish(
@@ -218,23 +314,33 @@ impl SlippageProtectionContract {
                 new_window: window,
             },
         );
+        Self::emit_config_updated(&env, old_config, &caller);
+        Ok(())
     }
 
-    pub fn get_max_slippage(env: Env) -> u32 {
+    /// Admin: returns the global max slippage (bps). Emits a `ConfigQueried`
+    /// event so reads of slippage configuration can be audited.
+    pub fn get_max_slippage(env: Env, caller: soroban_sdk::Address) -> u32 {
+        Self::require_admin_read(&env, &caller, "max_slippage_bps");
         Self::global_max_slippage(&env)
     }
 
-    /// Returns the effective max slippage (bps) for the given pair: the
+    /// Admin: returns the effective max slippage (bps) for the given pair: the
     /// per-pair override if one exists, otherwise the global default.
+    /// Emits a `ConfigQueried` event.
     pub fn get_pair_max_slippage(
         env: Env,
+        caller: soroban_sdk::Address,
         asset_a: soroban_sdk::Address,
         asset_b: soroban_sdk::Address,
     ) -> u32 {
+        Self::require_admin_read(&env, &caller, "pair_max_slippage_bps");
         Self::pair_max_slippage(&env, &asset_a, &asset_b)
     }
 
-    pub fn get_twap_window(env: Env) -> u32 {
+    /// Admin: returns the TWAP window (ledgers). Emits a `ConfigQueried` event.
+    pub fn get_twap_window(env: Env, caller: soroban_sdk::Address) -> u32 {
+        Self::require_admin_read(&env, &caller, "twap_window");
         Self::twap_window(&env)
     }
 
@@ -249,6 +355,20 @@ impl SlippageProtectionContract {
         }
     }
 
+    /// Authenticates an admin read of slippage config and emits a
+    /// `ConfigQueried` event naming the caller and the key that was read.
+    fn require_admin_read(env: &Env, caller: &soroban_sdk::Address, config_key: &str) {
+        caller.require_auth();
+        Self::require_admin(env, caller);
+        env.events().publish(
+            ("SLIPPAGE_PROTECTION", "config_queried"),
+            ConfigQueriedEvent {
+                caller: caller.clone(),
+                config_key: Symbol::new(env, config_key),
+            },
+        );
+    }
+
     fn global_max_slippage(env: &Env) -> u32 {
         env.storage()
             .instance()
@@ -261,6 +381,25 @@ impl SlippageProtectionContract {
             .instance()
             .get(&DataKey::TwapWindow)
             .unwrap_or(DEFAULT_TWAP_WINDOW)
+    }
+
+    fn config(env: &Env) -> SlippageConfig {
+        SlippageConfig {
+            max_slippage_bps: Self::global_max_slippage(env),
+            twap_window: Self::twap_window(env),
+        }
+    }
+
+    fn emit_config_updated(env: &Env, old_config: SlippageConfig, updated_by: &Address) {
+        env.events().publish(
+            ("SLIPPAGE_PROTECTION", "slippage_config_updated"),
+            SlippageConfigUpdatedEvent {
+                old_config,
+                new_config: Self::config(env),
+                updated_by: updated_by.clone(),
+                updated_at: env.ledger().sequence(),
+            },
+        );
     }
 
     /// Computes the time-weighted average price over the configured window.
@@ -317,6 +456,19 @@ impl SlippageProtectionContract {
             .unwrap_or_else(|| Self::global_max_slippage(env))
     }
 
+    /// Deducts `fee_bps` basis points from `amount`, returning the net amount.
+    fn net_after_fee(amount: i128, fee_bps: u32) -> i128 {
+        if amount <= 0 {
+            panic!("actual must be > 0");
+        }
+        let fee = amount
+            .checked_mul(fee_bps as i128)
+            .expect("overflow")
+            .checked_div(10_000)
+            .expect("div by zero");
+        amount.checked_sub(fee).expect("overflow")
+    }
+
     fn assert_within_tolerance(env: &Env, expected: i128, actual: i128, max_bps: u32) {
         if expected <= 0 {
             panic!("expected must be > 0");
@@ -353,6 +505,18 @@ impl SlippageProtectionContract {
                 },
             );
             panic!("SlippageExceeded");
+        }
+
+        // Near-miss: passed, but deviation is above 80% of the limit.
+        // Computed in u64 so `deviation_bps * 100` cannot overflow.
+        if (deviation_bps as u64) * 100 > (max_bps as u64) * 80 {
+            env.events().publish(
+                ("SLIPPAGE", "near_limit"),
+                SlippageNearLimitEvent {
+                    actual_slippage_bps: deviation_bps,
+                    limit_bps: max_bps,
+                },
+            );
         }
     }
 }

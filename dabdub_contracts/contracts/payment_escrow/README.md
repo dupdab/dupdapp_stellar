@@ -55,14 +55,12 @@ sequenceDiagram
 
 ## Deadline Passed Event
 
-When a dispute's resolution deadline (`dispute_resolution_deadline` ledger) has been reached or passed, anyone may call the permissionless `auto_resolve_dispute(payment_id)` entrypoint. This entrypoint panics if the deadline has not yet passed, so it only succeeds for genuinely expired disputes.
-
-On success it emits a `DeadlinePassed` event so the backend Soroban event indexer can detect expired disputes and trigger auto-resolution without polling every escrow. The event carries enough context to identify the expired dispute:
+When a dispute's resolution deadline (`dispute_resolution_deadline` ledger) has passed without an admin ruling, anyone may call the permissionless `emit_dispute_deadline_passed(payment_id)` entrypoint (issue #1836). It panics if the dispute is not open or the deadline has not yet passed. Otherwise it emits a `DisputeResolutionDeadlinePassed` event exactly once per dispute (later calls are no-ops) and moves no funds. The backend Soroban event indexer uses it to auto-escalate the dispute to a senior reviewer:
 
 | Field | Description |
 | --- | --- |
-| `escrow_id` / `payment_id` | Identifier of the escrow whose dispute expired |
-| `dispute_id` | Identifier of the expired dispute |
-| `deadline` | The dispute resolution deadline ledger that was passed |
+| `payment_id` | Identifier of the escrow whose dispute is open |
+| `opened_at` | Ledger at which the dispute was opened |
+| `deadline_at` | The dispute resolution deadline ledger that was passed |
 
-Indexers should subscribe to the `DeadlinePassed` topic and action the referenced dispute accordingly.
+Indexers should subscribe to the `DisputeResolutionDeadlinePassed` topic. Funds are still returned to the customer via the permissionless `auto_resolve_dispute(payment_id)` entrypoint, which panics unless the deadline has passed.

@@ -150,12 +150,38 @@ fn test_queue_action_emits_operation_queued_event() {
     let topic0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
     assert_eq!(topic0, Symbol::new(&env, "op_queued"));
 
-    let (op_id, operation, proposer, execute_after): (BytesN<32>, BytesN<32>, Address, u64) =
-        data.try_into_val(&env).unwrap();
+    let (op_id, operation, proposer, execute_after, execute_after_timestamp): (
+        BytesN<32>,
+        BytesN<32>,
+        Address,
+        u64,
+        u64,
+    ) = data.try_into_val(&env).unwrap();
     assert_eq!(op_id, action_id);
     assert_eq!(operation, action_id);
     assert_eq!(proposer, admin);
     assert_eq!(execute_after, queued.execute_after);
+    assert_eq!(execute_after_timestamp, queued.execute_after);
+}
+
+#[test]
+fn test_queue_action_event_includes_execute_after_timestamp() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 10);
+    let now = env.ledger().timestamp();
+    let ledger = env.ledger().sequence();
+
+    client.queue_action(&admin, &action_id);
+
+    let events = env.events().all();
+    let (_, _, data) = events.last().expect("expected an event to be emitted");
+    let (_, _, _, _, execute_after_timestamp): (BytesN<32>, BytesN<32>, Address, u64, u64) =
+        data.try_into_val(&env).unwrap();
+    assert_eq!(execute_after_timestamp, now + DEFAULT_MIN_DELAY_SECONDS);
+
+    let pending = client.get_pending_action(&action_id).unwrap();
+    assert_eq!(pending.queued_timestamp, now);
+    assert_eq!(pending.queued_ledger, ledger);
 }
 
 #[test]
@@ -381,4 +407,133 @@ fn test_execute_rejected_after_contract_version_bump() {
     assert_eq!(result, Err(Ok(crate::Error::ContractVersionMismatch)));
     // The pending action must still be present.
     assert!(client.get_pending_action(&action_id).is_some());
+}
+
+#[test]
+fn test_execute_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 100);
+
+    client.queue_action(&admin, &action_id);
+    let pending = client.get_pending_action(&action_id).expect("should be pending");
+
+    // Tamper with the stored operation parameters after queueing.
+    let mut tampered = pending.clone();
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 200));
+    tampered.operations = ops;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(action_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_action(&admin, &action_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(client.get_pending_action(&action_id).is_some());
+}
+
+#[test]
+fn test_execute_batch_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let batch_id = make_id(&env, 101);
+
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 30));
+    ops.push_back(make_id(&env, 31));
+    client.queue_batch(&admin, &batch_id, &ops);
+
+    // Substitute a different operation in the stored batch.
+    let mut tampered = client.get_pending_action(&batch_id).expect("should be pending");
+    let mut swapped: Vec<BytesN<32>> = Vec::new(&env);
+    swapped.push_back(make_id(&env, 30));
+    swapped.push_back(make_id(&env, 99));
+    tampered.operations = swapped;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(batch_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_batch(&admin, &batch_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(!client.is_operation_executed(&make_id(&env, 99)));
+}
+
+#[test]
+fn test_executed_operation_storage_is_bounded() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 42);
+
+    client.queue_action(&admin, &action_id);
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+    client.execute_action(&admin, &action_id);
+
+    // Pending entry is gone and the executed marker carries a bounded TTL.
+    assert!(client.get_pending_action(&action_id).is_none());
+    assert!(client.is_operation_executed(&action_id));
+
+    env.as_contract(&client.address, || {
+        let key = crate::DataKey::Executed(action_id.clone());
+        let ttl = env.storage().persistent().get_ttl(&key);
+        assert!(ttl <= crate::EXECUTED_TTL_SECONDS);
+    });
+
+    // After the TTL elapses the marker is pruned, so storage does not grow
+    // indefinitely with executed operations.
+    env.ledger().with_mut(|li| {
+        li.timestamp += crate::EXECUTED_TTL_SECONDS + 1;
+        li.sequence_number += crate::EXECUTED_TTL_SECONDS as u32 + 1;
+    });
+    assert!(!client.is_operation_executed(&action_id));
+}
+
+#[test]
+fn test_pending_operations_capped_at_default_limit() {
+    let (env, admin, client) = setup_env();
+    assert_eq!(
+        client.get_max_pending_operations(),
+        DEFAULT_MAX_PENDING_OPERATIONS
+    );
+
+    for i in 0..DEFAULT_MAX_PENDING_OPERATIONS {
+        let action_id = make_id(&env, i as u8);
+        client.queue_action(&admin, &action_id);
+    }
+
+    // The next queued operation is rejected once the cap is reached.
+    let overflow_id = make_id(&env, 200);
+    let result = client.try_queue_action(&admin, &overflow_id);
+    assert_eq!(result, Err(Ok(Error::TooManyPendingOperations)));
+    assert!(client.get_pending_action(&overflow_id).is_none());
+
+    // Cancelling a pending operation frees a slot for a new one.
+    client.cancel_timelock(&admin, &make_id(&env, 0));
+    client.queue_action(&admin, &overflow_id);
+    assert!(client.get_pending_action(&overflow_id).is_some());
+}
+
+#[test]
+fn test_pending_operations_cap_is_configurable() {
+    let (env, admin, client) = setup_env();
+    client.set_max_pending_operations(&admin, &2);
+    assert_eq!(client.get_max_pending_operations(), 2);
+
+    client.queue_action(&admin, &make_id(&env, 1));
+    client.queue_action(&admin, &make_id(&env, 2));
+
+    let result = client.try_queue_action(&admin, &make_id(&env, 3));
+    assert_eq!(result, Err(Ok(Error::TooManyPendingOperations)));
+
+    // Batches are subject to the same cap.
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 30));
+    let batch_result = client.try_queue_batch(&admin, &make_id(&env, 4), &ops);
+    assert_eq!(batch_result, Err(Ok(Error::TooManyPendingOperations)));
+}
+
 }

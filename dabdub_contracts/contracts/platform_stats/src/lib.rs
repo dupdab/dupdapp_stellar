@@ -66,7 +66,8 @@ pub enum DataKey {
     ///
     /// Stored in `persistent()` storage with a short TTL so historical buckets
     /// expire naturally instead of accumulating forever in the shared
-    /// `instance()` footprint.
+    /// `instance()` footprint. (See "Footprint" and "Instance storage" in
+    /// docs/glossary.md.)
     ActiveBucket(u32),
     /// Daily snapshot of the platform totals, keyed by day index.
     StatsSnapshot(u32),
