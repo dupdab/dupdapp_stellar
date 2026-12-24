@@ -117,6 +117,7 @@ export class SorobanEventsService {
   private readonly logger = new Logger(SorobanEventsService.name);
   private readonly rpcUrl: string;
   private readonly contractIds: string[];
+  private readonly liquidityRouterId: string | undefined;
   private readonly pollIntervalMs: number;
   private readonly initialLedger: number;
   private readonly network: string;
@@ -185,6 +186,8 @@ export class SorobanEventsService {
       .split(',')
       .map((contractId) => contractId.trim())
       .filter(Boolean);
+
+    this.liquidityRouterId = config.get<string>('LIQUIDITY_ROUTER_CONTRACT_ID') || undefined;
 
     const pollIntervalMs = Number(config.get<string>('SOROBAN_EVENT_POLL_INTERVAL_MS') ?? 5000);
     const initialLedger = Number(config.get<string>('SOROBAN_EVENT_START_LEDGER') ?? 1);
@@ -620,6 +623,57 @@ export class SorobanEventsService {
       if (record.value !== undefined) return this.decodeTimestamp(record.value);
     }
     return null;
+  }
+
+  /**
+   * Issue #1784: Calls the liquidity_router `health_check` entry point before a
+   * settlement batch is submitted. Throws when the router reports no routes or
+   * a stale oracle price so the batch is not submitted against a broken router.
+   */
+  async assertLiquidityRouterHealthy(oracleTimestamp: number): Promise<void> {
+    if (!this.liquidityRouterId) {
+      throw new Error('LIQUIDITY_ROUTER_CONTRACT_ID is not configured');
+    }
+    const response = await fetch(this.rpcUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: ++this.requestId,
+        method: 'simulateTransaction',
+        params: {
+          transaction: JSON.stringify({
+            contractId: this.liquidityRouterId,
+            function: 'health_check',
+            args: [{ u64: oracleTimestamp }],
+          }),
+        },
+      }),
+    });
+    if (!response.ok) {
+      this.recordTxFailure(`http_${response.status}`);
+      throw new Error(`Soroban RPC returned HTTP ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      result?: { route_count?: number; oracle_fresh?: boolean };
+      error?: { code: number; message: string };
+    };
+    if (body.error) {
+      this.recordTxFailure(`rpc_${body.error.code}`);
+      throw new Error(`Soroban RPC ${body.error.code}: ${body.error.message}`);
+    }
+    const health = body.result;
+    if (!health || typeof health.route_count !== 'number' || typeof health.oracle_fresh !== 'boolean') {
+      this.recordTxFailure('invalid_response');
+      throw new Error('liquidity_router health_check returned an invalid response');
+    }
+    if (health.route_count <= 0 || !health.oracle_fresh) {
+      this.recordTxFailure('router_unhealthy');
+      throw new Error(
+        `liquidity_router unhealthy: route_count=${health.route_count} oracle_fresh=${health.oracle_fresh}`,
+      );
+    }
+    this.recordTxSuccess();
   }
 
   private async getEvents(startLedger: number, cursor: string | null): Promise<GetEventsResult> {
