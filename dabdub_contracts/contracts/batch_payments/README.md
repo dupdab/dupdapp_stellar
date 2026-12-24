@@ -30,8 +30,13 @@ when a batch is created and is not mutated afterwards.
 | Event | Topics | Data | Emitted when |
 | --- | --- | --- | --- |
 | `PaymentCreated` | `("PaymentCreated",)` | `(payment_id, merchant, amount, memo, customer)` | Each payment record is created. |
+| `BatchCreated` | `("BatchCreated",)` | `BatchCreatedEvent { merchant, batch_size, payment_ids }` | Once per `create_batch` call, after all `PaymentCreated` events. |
 
-One event is emitted per payment record.
+One `PaymentCreated` event is emitted per payment record. `BatchCreated` is a
+single summary event per batch: `merchant` is the address that created the
+batch (use it to route the event to the correct merchant without a lookup),
+`batch_size` is the number of payments, and `payment_ids` lists every created
+payment ID in creation order.
 
 ## Admin operations
 
