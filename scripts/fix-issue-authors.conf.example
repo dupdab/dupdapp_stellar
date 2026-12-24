@@ -1,0 +1,5 @@
+# Author list for scripts/fix-issue-authors.sh
+# One GitHub username per line. Blank lines and '#' comments are ignored.
+# Copy to scripts/fix-issue-authors.conf and edit as needed.
+#
+# martinzhames

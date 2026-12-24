@@ -4,7 +4,8 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, BytesN, Env,
+    Vec,
 };
 
 pub const VERSION: u32 = 1u32;
@@ -157,6 +158,7 @@ impl AdminTimelockContract {
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
         let execute_after = now + min_delay;
+        Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
@@ -198,6 +200,7 @@ impl AdminTimelockContract {
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
         let execute_after = now + min_delay;
+        Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
@@ -375,6 +378,14 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, EXECUTED_TTL_SECONDS, EXECUTED_TTL_SECONDS);
+    }
+
+    /// Rejects any queued operation whose `execute_after` is closer than the
+    /// hard minimum delay to `now`, regardless of the stored `min_delay`.
+    fn validate_execute_after(env: &Env, now: u64, execute_after: u64) {
+        if execute_after < now + DEFAULT_MIN_DELAY_SECONDS {
+            panic_with_error!(env, Error::TimelockTooShort);
+        }
     }
 
     fn require_admin(env: &Env, caller: &Address) {
