@@ -35,7 +35,7 @@ WASM_SIZE_BUDGET_registry         ?= $(WASM_SIZE_LIMIT)
 
 .PHONY: all help build build-optimised check-wasm-size wasm-size-report test integration-test verify-deployment lint lint-clippy lint-fmt lint-audit coverage coverage-check coverage-report \
         $(addprefix build-,$(CONTRACTS)) $(addprefix test-,$(CONTRACTS)) $(addprefix coverage-,$(CONTRACTS)) \
-        deploy-testnet local-testnet-start local-testnet-stop local-testnet-deploy \
+        deploy-testnet reset-testnet local-testnet-start local-testnet-stop local-testnet-deploy \
         dev dev-down simnet-start simnet-stop simnet-deploy simnet-fund \
         monitoring monitoring-stop
 
@@ -53,6 +53,7 @@ help:
 	@echo "  make coverage           Run per-contract coverage and enforce threshold"
 	@echo "  make help               Show this help message"
 	@echo "  make deploy-testnet     Build and deploy all contracts to Stellar testnet"
+	@echo "  make reset-testnet      Wipe local testnet state and redeploy (see docs/testnet-reset.md)"
 	@echo ""
 	@echo "Local dev environment (single command):"
 	@echo "  make dev                Start local Stellar simnet + deploy contracts"
@@ -205,6 +206,21 @@ monitoring-stop:
 
 deploy-testnet:
 	./scripts/deploy-testnet.sh
+
+# Wipe all local testnet state (containers, volumes, local identities and
+# deployment artifacts) and bring up a clean local testnet with freshly
+# deployed contracts. See docs/testnet-reset.md for the full procedure.
+reset-testnet:
+	@echo "==> Stopping local testnet and removing volumes..."
+	-@docker compose -f docker-compose.dev.yml down -v --remove-orphans
+	-@stellar network stop local
+	@echo "==> Removing local identities and deployment artifacts..."
+	-@rm -rf .stellar/identity deployments/local.json
+	@echo "==> Starting a clean local testnet..."
+	@$(MAKE) --no-print-directory local-testnet-start
+	@echo "==> Redeploying contracts (deployer identity is created and funded automatically)..."
+	@$(MAKE) --no-print-directory local-testnet-deploy
+	@echo "Local testnet reset complete. RPC: http://localhost:8000/soroban/rpc"
 
 # Run all lint checks in sequence. Stops on the first failure with a clear
 # message identifying which check failed.

@@ -468,6 +468,39 @@ jobs:
           echo "Publishing contract transaction observability assets"
           ls -la observability/ || true
 
+      # ------------------------------------------------------------------
+      # Rollback step (commented out — run manually only when an upgrade
+      # fails). Re-installs the previous known-good WASM hash recorded in the
+      # deployment log and re-applies it through the timelocked upgrade path.
+      # See docs/escrow_upgrade_procedure.md#rollback.
+      # ------------------------------------------------------------------
+      # - name: Rollback to previous WASM
+      #   if: failure()
+      #   env:
+      #     PREVIOUS_WASM_HASH: ${{ vars.PREVIOUS_WASM_HASH }}
+      #     PAYMENT_ESCROW_ID: ${{ steps.deploy.outputs.payment_escrow_id }}
+      #     ADMIN_SECRET: ${{ secrets.TESTNET_ADMIN_SECRET }}
+      #   run: |
+      #     set -euo pipefail
+      #     # Retrieve the previous hash from the deployment log if not supplied:
+      #     #   gh run download --name deploy-manifest-<sha> --dir manifest/
+      #     #   jq -r '.contracts.payment_escrow.wasm_sha256' manifest/deploy-manifest.json
+      #     : "${PREVIOUS_WASM_HASH:?set PREVIOUS_WASM_HASH from the deployment log}"
+      #     stellar contract invoke \
+      #       --id "$PAYMENT_ESCROW_ID" \
+      #       --source "$ADMIN_SECRET" \
+      #       --network testnet \
+      #       -- schedule_upgrade \
+      #       --caller "$ADMIN_ADDRESS" \
+      #       --new_wasm_hash "$PREVIOUS_WASM_HASH"
+      #     # Wait for the timelock (~17,280 ledgers), then apply:
+      #     stellar contract invoke \
+      #       --id "$PAYMENT_ESCROW_ID" \
+      #       --source "$ADMIN_SECRET" \
+      #       --network testnet \
+      #       -- apply_upgrade \
+      #       --caller "$ADMIN_ADDRESS"
+
   # -----------------------------------------------------------------------
   # Run the integration test suite against the freshly deployed testnet
   # contracts. Only runs on merge to main (same gate as deploy-testnet).
