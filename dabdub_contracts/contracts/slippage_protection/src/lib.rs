@@ -33,6 +33,12 @@ struct SlippageExceededEvent {
 }
 
 #[contracttype]
+struct SlippageNearLimitEvent {
+    actual_slippage_bps: u32,
+    limit_bps: u32,
+}
+
+#[contracttype]
 struct MaxSlippageUpdatedEvent {
     old_bps: u32,
     new_bps: u32,
@@ -353,6 +359,18 @@ impl SlippageProtectionContract {
                 },
             );
             panic!("SlippageExceeded");
+        }
+
+        // Near-miss: passed, but deviation is above 80% of the limit.
+        // Computed in u64 so `deviation_bps * 100` cannot overflow.
+        if (deviation_bps as u64) * 100 > (max_bps as u64) * 80 {
+            env.events().publish(
+                ("SLIPPAGE", "near_limit"),
+                SlippageNearLimitEvent {
+                    actual_slippage_bps: deviation_bps,
+                    limit_bps: max_bps,
+                },
+            );
         }
     }
 }
