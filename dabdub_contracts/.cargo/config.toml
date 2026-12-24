@@ -5,8 +5,25 @@ linker = "rust-lld.exe"
 # Force a deterministic build environment so the same source produces the
 # same WASM hash across machines and CI agents.
 [build]
+# Standardise the build target across developer machines and CI (issue #1831).
+target = "wasm32v1-none"
 # Never embed absolute paths / machine-specific metadata in artifacts.
 rustflags = ["--remap-path-prefix", "="]
+
+# Release profile matching `make build-optimised` (issue #1831).
+# Size-optimised codegen so the wasm-opt -Oz pass in the Makefile starts from
+# the smallest possible input; keeps the 64 KB per-contract budget reachable.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = false
+panic = "abort"
+incremental = false
+codegen-units = 1
+rpath = false
+lto = true
+debug-assertions = false
+strip = true
 
 [target.wasm32-unknown-unknown]
 # Deterministic codegen: disable incremental compilation artifacts and

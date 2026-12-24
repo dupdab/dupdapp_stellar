@@ -42,6 +42,8 @@
 //!
 //! ## TTL extension strategy
 //!
+//! (TTL, archival and restore are defined in `docs/glossary.md`.)
+//!
 //! * Instance TTL is extended on each state-changing admin call so the
 //!   contract instance and its `Admin`/`MerchantCount` entries stay live.
 //! * Persistent merchant and index entries should have their TTL extended
@@ -52,7 +54,9 @@
 
 mod test;
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, token, Address, Env, String, Vec,
+};
 
 /// Lifecycle states for a registered merchant.
 ///
@@ -128,14 +132,22 @@ const MAX_METADATA_BYTES: u32 = 1024;
 /// so the index can never expand without limit.
 const DEFAULT_MAX_MERCHANTS: u32 = 10_000;
 
+/// Minimum native XLM balance a merchant account must hold to register:
+/// 2 XLM = 20_000_000 stroops (1 XLM = 10_000_000 stroops). Checked with a
+/// strict `>` comparison, so a balance of exactly 2 XLM is rejected. Accounts
+/// below this threshold leave too little headroom for reserves and fees.
+const MIN_XLM_BALANCE_STROOPS: i128 = 20_000_000;
+
 /// Errors surfaced by the registry.
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// Merchant metadata exceeded {@link MAX_METADATA_BYTES} (1KB).
     MetadataTooLarge = 1,
+    /// Merchant's native XLM balance is not above {@link MIN_XLM_BALANCE_STROOPS} (2 XLM).
+    InsufficientXlmBalance = 2,
     /// Registration rejected because `max_merchants` has been reached.
-    RegistryFull = 2,
+    RegistryFull = 3,
 }
 
 /// Storage keys used by the registry.
@@ -143,9 +155,15 @@ pub enum Error {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    /// Native XLM Stellar Asset Contract address, used to read merchant XLM
+    /// balances at registration. Set once in the constructor.
+    XlmToken,
     /// Pending admin proposed via `propose_admin`, awaiting `accept_admin`.
     PendingAdmin,
     Merchant(Address),
+    /// Merchant's country code. Kept under its own key rather than as a field
+    /// on `MerchantRecord`, so existing persisted records keep decoding.
+    MerchantCountry(Address),
     /// Index of all registered merchant addresses, for paginated listing.
     Merchants,
     /// Number of merchants registered so far. Stored as a single scalar so
@@ -229,6 +247,7 @@ struct MerchantUpdatedEvent {
 }
 
 #[contracttype]
+#[contracttype]
 struct MaxMerchantsIncreaseScheduledEvent {
     new_max_merchants: u32,
     apply_ledger: u32,
@@ -238,6 +257,14 @@ struct MaxMerchantsIncreaseScheduledEvent {
 struct MaxMerchantsUpdatedEvent {
     old_max_merchants: u32,
     new_max_merchants: u32,
+}
+
+#[contracttype]
+struct MerchantCountryUpdatedEvent {
+    merchant_id: Address,
+    old_country: String,
+    new_country: String,
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -253,8 +280,9 @@ impl MerchantRegistryContract {
     // Constructor
     // ------------------------------------------------------------------
 
-    pub fn __constructor(env: Env, admin: Address) {
+    pub fn __constructor(env: Env, admin: Address, xlm_token: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::XlmToken, &xlm_token);
         env.storage().instance().set(&DataKey::MerchantCount, &0u32);
         env.storage()
             .instance()
@@ -337,6 +365,13 @@ impl MerchantRegistryContract {
     // ------------------------------------------------------------------
 
     /// Register a new merchant.  Callable by admin only.
+    ///
+    /// Requirements:
+    /// * `merchant` must be a funded Stellar account holding a native XLM
+    ///   balance strictly greater than 2 XLM (`MIN_XLM_BALANCE_STROOPS`).
+    ///   Otherwise the call panics with `Error::InsufficientXlmBalance`.
+    ///   Contract addresses have no XLM account and are rejected the same way.
+    /// * `name` must be at most `MAX_METADATA_BYTES` bytes.
     pub fn register_merchant(env: Env, caller: Address, merchant: Address, name: String) {
         caller.require_auth();
         Self::require_admin(&env, &caller);
@@ -366,6 +401,18 @@ impl MerchantRegistryContract {
             .unwrap_or(DEFAULT_MAX_MERCHANTS);
         if count >= max_merchants {
             panic!("{:?}", Error::RegistryFull);
+        }
+
+        // Reject merchants that cannot pay for their own account reserves and
+        // fees. Checked before any write so a failed registration leaves no state.
+        let xlm_token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::XlmToken)
+            .expect("XLM token not set");
+        let xlm_balance = token::Client::new(&env, &xlm_token).balance(&merchant);
+        if xlm_balance <= MIN_XLM_BALANCE_STROOPS {
+            panic!("{:?}", Error::InsufficientXlmBalance);
         }
 
         let record = MerchantRecord {
@@ -424,6 +471,49 @@ impl MerchantRegistryContract {
                 merchant,
                 old_name,
                 name,
+            },
+        );
+    }
+
+    /// Update a registered merchant's country. Callable by admin only.
+    ///
+    /// Emits `MerchantCountryUpdated` so off-chain consumers (e.g. the backend
+    /// currency mapping) can refresh any state keyed on the merchant's country.
+    /// A merchant with no country set yet reports an empty `old_country`.
+    pub fn update_merchant_country(env: Env, caller: Address, merchant: Address, country: String) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        if country.len() == 0 {
+            panic!("Merchant country cannot be empty");
+        }
+        if Self::metadata_len(&country) > MAX_METADATA_BYTES {
+            panic!("{:?}", Error::MetadataTooLarge);
+        }
+
+        let record_key = DataKey::Merchant(merchant.clone());
+        if !env.storage().persistent().has(&record_key) {
+            panic!("Merchant not found");
+        }
+
+        let country_key = DataKey::MerchantCountry(merchant.clone());
+        let old_country: String = env
+            .storage()
+            .persistent()
+            .get(&country_key)
+            .unwrap_or(String::from_str(&env, ""));
+        if old_country == country {
+            panic!("Merchant country unchanged");
+        }
+
+        env.storage().persistent().set(&country_key, &country);
+
+        env.events().publish(
+            ("REGISTRY", "merchant_country_updated"),
+            MerchantCountryUpdatedEvent {
+                merchant_id: merchant,
+                old_country,
+                new_country: country,
             },
         );
     }
@@ -606,20 +696,6 @@ impl MerchantRegistryContract {
     }
 
     /// Return the current fee tier for a merchant.
-    pub fn get_fee_tier(env: Env, 
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
-    }
-
-    /// Return the current fee tier for a merchant.
     pub fn get_fee_tier(env: Env, merchant: Address) -> u32 {
         env.storage()
             .persistent()
@@ -742,21 +818,7 @@ impl MerchantRegistryContract {
             i += 1;
         }
 
-        let start = page.min(total);
-        let end = start.saturating_add(page_size).min(total);
-        let mut i = start;
-        while i < end {
-            if let Some(addr) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, Address>(&DataKey::MerchantAt(i))
-            {
-                result.push_back(addr);
-            }
-            i += 1;
-        }
-
-
+        result
     }
 
     // ------------------------------------------------------------------

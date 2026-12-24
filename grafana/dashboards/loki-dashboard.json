@@ -97,6 +97,7 @@
         }
       ],
       "title": "Log Rate by Level",
+      "description": "Log line rate grouped by log level (info, warn, error) from the backend-logs Loki job.",
       "type": "timeseries"
     },
     {
@@ -132,6 +133,7 @@
         }
       ],
       "title": "Application Logs",
+      "description": "Raw backend application logs, filterable by the Correlation ID template variable.",
       "type": "logs"
     }
   ],
