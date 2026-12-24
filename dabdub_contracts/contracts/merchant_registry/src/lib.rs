@@ -52,7 +52,9 @@
 
 mod test;
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, token, Address, Env, String, Vec,
+};
 
 /// Lifecycle states for a registered merchant.
 #[contracttype]
@@ -121,12 +123,20 @@ const MAX_FEE_BPS: u32 = 1000;
 /// payloads would create oversized ledger entries, so registration rejects them.
 const MAX_METADATA_BYTES: u32 = 1024;
 
+/// Minimum native XLM balance a merchant account must hold to register:
+/// 2 XLM = 20_000_000 stroops (1 XLM = 10_000_000 stroops). Checked with a
+/// strict `>` comparison, so a balance of exactly 2 XLM is rejected. Accounts
+/// below this threshold leave too little headroom for reserves and fees.
+const MIN_XLM_BALANCE_STROOPS: i128 = 20_000_000;
+
 /// Errors surfaced by the registry.
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// Merchant metadata exceeded {@link MAX_METADATA_BYTES} (1KB).
     MetadataTooLarge = 1,
+    /// Merchant's native XLM balance is not above {@link MIN_XLM_BALANCE_STROOPS} (2 XLM).
+    InsufficientXlmBalance = 2,
 }
 
 /// Storage keys used by the registry.
@@ -134,6 +144,9 @@ pub enum Error {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    /// Native XLM Stellar Asset Contract address, used to read merchant XLM
+    /// balances at registration. Set once in the constructor.
+    XlmToken,
     /// Pending admin proposed via `propose_admin`, awaiting `accept_admin`.
     PendingAdmin,
     Merchant(Address),
@@ -235,8 +248,9 @@ impl MerchantRegistryContract {
     // Constructor
     // ------------------------------------------------------------------
 
-    pub fn __constructor(env: Env, admin: Address) {
+    pub fn __constructor(env: Env, admin: Address, xlm_token: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::XlmToken, &xlm_token);
         env.storage().instance().set(&DataKey::MerchantCount, &0u32);
     }
 
@@ -316,6 +330,13 @@ impl MerchantRegistryContract {
     // ------------------------------------------------------------------
 
     /// Register a new merchant.  Callable by admin only.
+    ///
+    /// Requirements:
+    /// * `merchant` must be a funded Stellar account holding a native XLM
+    ///   balance strictly greater than 2 XLM (`MIN_XLM_BALANCE_STROOPS`).
+    ///   Otherwise the call panics with `Error::InsufficientXlmBalance`.
+    ///   Contract addresses have no XLM account and are rejected the same way.
+    /// * `name` must be at most `MAX_METADATA_BYTES` bytes.
     pub fn register_merchant(env: Env, caller: Address, merchant: Address, name: String) {
         caller.require_auth();
         Self::require_admin(&env, &caller);
@@ -329,6 +350,18 @@ impl MerchantRegistryContract {
         let key = DataKey::Merchant(merchant.clone());
         if env.storage().persistent().has(&key) {
             panic!("Merchant already registered");
+        }
+
+        // Reject merchants that cannot pay for their own account reserves and
+        // fees. Checked before any write so a failed registration leaves no state.
+        let xlm_token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::XlmToken)
+            .expect("XLM token not set");
+        let xlm_balance = token::Client::new(&env, &xlm_token).balance(&merchant);
+        if xlm_balance <= MIN_XLM_BALANCE_STROOPS {
+            panic!("{:?}", Error::InsufficientXlmBalance);
         }
 
         let record = MerchantRecord {
@@ -617,20 +650,6 @@ impl MerchantRegistryContract {
     }
 
     /// Return the current fee tier for a merchant.
-    pub fn get_fee_tier(env: Env, 
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
-    }
-
-    /// Return the current fee tier for a merchant.
     pub fn get_fee_tier(env: Env, merchant: Address) -> u32 {
         env.storage()
             .persistent()
@@ -739,21 +758,7 @@ impl MerchantRegistryContract {
             i += 1;
         }
 
-        let start = page.min(total);
-        let end = start.saturating_add(page_size).min(total);
-        let mut i = start;
-        while i < end {
-            if let Some(addr) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, Address>(&DataKey::MerchantAt(i))
-            {
-                result.push_back(addr);
-            }
-            i += 1;
-        }
-
-
+        result
     }
 
     // ------------------------------------------------------------------
