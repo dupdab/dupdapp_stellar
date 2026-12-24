@@ -49,8 +49,11 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
-    AlreadyDeposited = 24,
-    RecipientNotAllowed = 25,
+    InvalidDisputeNote = 24,
+    AmountMismatch = 25,
+    TokenTransferFailed = 26,
+    AlreadyDeposited = 27,
+    RecipientNotAllowed = 28,
 }
 
 #[contracttype]
@@ -67,6 +70,18 @@ trait MerchantRegistry {
     fn is_approved(env: Env, merchant: Address) -> bool;
 }
 
+/// Closed set of reasons a dispute can be opened with. Constraining the reason
+/// to these variants keeps analytics and routing well-defined.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisputeReason {
+    NotDelivered,
+    WrongAmount,
+    DoubleCharge,
+    Fraud,
+    Other,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaymentStatus {
@@ -75,6 +90,11 @@ pub enum PaymentStatus {
     Disputed,
     Released,
     Expired,
+    /// The release was authorised and the outbound token transfer was attempted
+    /// but the token contract rejected it (e.g. a frozen trustline). The record
+    /// is kept in this state so the payment is not silently lost and can be
+    /// retried once the token contract accepts transfers again.
+    ReleasedPending,
 }
 
 #[contracttype]
@@ -94,11 +114,15 @@ pub struct PaymentEscrow {
     pub expiry: u32,
     pub dispute_window_end: u32,
     pub dispute_resolution_deadline: u32,
-    pub dispute_reason: Option<String>,
+    pub dispute_reason: Option<DisputeReason>,
+    /// Optional free-text detail. Only accepted when `dispute_reason` is `Other`.
+    pub dispute_note: Option<String>,
     pub asset_type: AssetType,
 }
 
-// Storage strategy (see docs/storage-strategy.md for full rationale):
+// Storage strategy (see docs/storage-strategy.md for full rationale; terms such
+// as instance/persistent/temporary storage, TTL and archival are defined in
+// docs/glossary.md):
 //
 // * Instance storage holds contract-wide configuration (admin, token addresses,
 //   registry, emergency signers, upgrade timelock, version, limits). It is
@@ -143,6 +167,9 @@ pub enum DataKey {
     /// Admin-managed allowlist of addresses that `emergency_drain` may send
     /// funds to (issue #1754).
     EmergencyDrainRecipients,
+    /// Set once `DisputeResolutionDeadlinePassed` has been emitted for a
+    /// payment (issue #1836), so the event fires at most once per dispute.
+    DisputeDeadlineEmitted(BytesN<32>),
 }
 
 #[contracttype]
@@ -173,6 +200,16 @@ pub struct PaymentExpiredEvent {
     pub payment_id: BytesN<32>,
     pub merchant_id: Address,
     pub amount: i128,
+}
+
+/// Emitted once when a dispute's resolution deadline has passed without an
+/// admin ruling (issue #1836). The backend indexer listens for this event to
+/// auto-escalate the dispute to a senior reviewer.
+#[contracttype]
+pub struct DisputeResolutionDeadlinePassedEvent {
+    pub payment_id: BytesN<32>,
+    pub opened_at: u32,
+    pub deadline_at: u32,
 }
 
 #[contracttype]
@@ -218,6 +255,7 @@ const DEFAULT_MAX_TTL_LEDGERS: u32 = 518_400;
 /// Default dispute resolution window: 2160 ledgers (~3 days at 5s/ledger).
 /// Admin-configurable via `set_dispute_resolution_window_ledgers` (issue #1753).
 const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 2_160;
+const MAX_DISPUTE_NOTE_BYTES: u32 = 256;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
@@ -767,6 +805,7 @@ impl PaymentEscrowContract {
             dispute_window_end,
             dispute_resolution_deadline: 0,
             dispute_reason: None,
+            dispute_note: None,
             asset_type,
         };
 
@@ -797,6 +836,8 @@ impl PaymentEscrowContract {
     /// The caller must be the admin OR the payment's own merchant (issue #1497).
     /// A merchant can only release their own payments; calling release on a
     /// payment belonging to a different merchant panics with "Unauthorized".
+    /// An admin-initiated release also requires the payment's merchant to
+    /// co-sign the invocation (issue #1838).
     pub fn release(env: Env, caller: Address, payment_id: BytesN<32>) -> Result<(), ContractError> {
         // Reentrancy guard (issue #1494).
         Self::enter_reentrancy_guard(&env);
@@ -810,17 +851,29 @@ impl PaymentEscrowContract {
 
         Self::require_releasable(&env, &payment)?;
 
+        // The transfer amount is derived from the stored deposit, never from the
+        // caller. Reject any record where already-released funds exceed the
+        // deposit: `remaining_amount` saturates to 0 in that case, which would
+        // mark the payment Released while transferring nothing.
+        if payment.released_amount < 0 || payment.released_amount > payment.amount {
+            return Err(ContractError::AmountMismatch);
+        }
+
         let remaining = Self::remaining_amount(&payment);
         Self::require_large_action_authorization(&env, &caller, remaining);
 
         // CEI: mark the payment settled before invoking the token callback so a
         // malicious recipient cannot re-enter `release` / `refund` and double-claim
-        // funds while the status is still `Pending`.
+        // funds while the status is still `Pending`. The record is persisted in
+        // `ReleasedPending` first so that a rejected token transfer (e.g. a frozen
+        // trustline) leaves the payment in a consistent, retryable state instead of
+        // losing the record or reverting to `Pending`.
         payment.released_amount = payment.amount;
-        payment.status = PaymentStatus::Released;
+        payment.status = PaymentStatus::ReleasedPending;
         let release_key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&release_key, &payment);
 
-        Self::transfer_from_contract(&env, &payment.merchant, remaining, &payment.asset_type);
+        Self::transfer_from_contract(&env, &payment.merchant, remaining, &payment.asset_type)?;
 
         env.storage().persistent().remove(&release_key);
 
@@ -983,7 +1036,13 @@ impl PaymentEscrowContract {
     /// remainder — funds already released to the merchant are not clawed
     /// back. See `test_dispute_after_partial_release_resolves_to_customer`
     /// and `test_dispute_after_partial_release_resolves_to_merchant`.
-    pub fn dispute(env: Env, caller: Address, payment_id: BytesN<32>, _reason: String) -> Result<(), ContractError> {
+    pub fn dispute(
+        env: Env,
+        caller: Address,
+        payment_id: BytesN<32>,
+        reason: DisputeReason,
+        note: Option<String>,
+    ) -> Result<(), ContractError> {
         caller.require_auth();
 
         let mut payment = Self::get_payment(env.clone(), payment_id.clone())?;
@@ -999,6 +1058,11 @@ impl PaymentEscrowContract {
         if env.ledger().sequence() > payment.dispute_window_end {
             return Err(ContractError::DisputeWindowExpired);
         }
+        if let Some(ref text) = note {
+            if reason != DisputeReason::Other || text.len() > MAX_DISPUTE_NOTE_BYTES {
+                return Err(ContractError::InvalidDisputeNote);
+            }
+        }
 
         let resolution_deadline = env
             .ledger()
@@ -1007,7 +1071,8 @@ impl PaymentEscrowContract {
             .expect("Dispute resolution deadline overflow");
         payment.status = PaymentStatus::Disputed;
         payment.dispute_resolution_deadline = resolution_deadline;
-        payment.dispute_reason = Some(_reason.clone());
+        payment.dispute_reason = Some(reason);
+        payment.dispute_note = note;
         let dispute_key = DataKey::Payment(payment_id.clone());
         env.storage().persistent().set(&dispute_key, &payment);
         env.storage()
@@ -1065,6 +1130,43 @@ impl PaymentEscrowContract {
             ("ESCROW", "EscrowClosed"),
             EscrowClosedEvent {
                 payment_id: payment_id.clone(),
+            },
+        );
+    }
+
+    /// Emits `DisputeResolutionDeadlinePassed { payment_id, opened_at, deadline_at }`
+    /// once the admin resolution deadline has passed without a ruling (issue #1836).
+    /// Anyone may call this. It moves no funds and is idempotent: repeated calls
+    /// after the first emission are no-ops. Funds are still returned via
+    /// `auto_resolve_dispute`.
+    pub fn emit_dispute_deadline_passed(env: Env, payment_id: BytesN<32>) {
+        let payment = Self::get_payment(env.clone(), payment_id.clone());
+        if payment.status != PaymentStatus::Disputed {
+            panic!("Dispute is not open");
+        }
+        if env.ledger().sequence() <= payment.dispute_resolution_deadline {
+            panic!("Dispute resolution deadline has not passed");
+        }
+
+        let emitted_key = DataKey::DisputeDeadlineEmitted(payment_id.clone());
+        if env.storage().persistent().has(&emitted_key) {
+            return;
+        }
+        env.storage().persistent().set(&emitted_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&emitted_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+
+        // `dispute()` sets `dispute_resolution_deadline = opened_ledger + DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS`.
+        let opened_at = payment
+            .dispute_resolution_deadline
+            .saturating_sub(DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS);
+        env.events().publish(
+            ("ESCROW", "DisputeResolutionDeadlinePassed"),
+            DisputeResolutionDeadlinePassedEvent {
+                payment_id,
+                opened_at,
+                deadline_at: payment.dispute_resolution_deadline,
             },
         );
     }
@@ -1397,12 +1499,6 @@ impl PaymentEscrowContract {
         }
         Ok(())
     }
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        if caller != &admin {
-            return Err(ContractError::NotAdmin);
-        }
-        Ok(())
-    }
 
     fn require_large_action_authorization(env: &Env, caller: &Address, amount: i128) {
         let threshold: i128 = env
@@ -1429,9 +1525,14 @@ impl PaymentEscrowContract {
     /// Allow caller if they are the admin OR the payment's own merchant.
     /// This prevents one merchant from releasing another merchant's escrow
     /// (issue #1497).
+    ///
+    /// When the caller is the admin, the payment's merchant must also
+    /// authorize the invocation (co-signature). A compromised admin key alone
+    /// therefore cannot move merchant funds out of escrow (issue #1838).
     fn require_admin_or_payment_merchant(env: &Env, caller: &Address, payment: &PaymentEscrow) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         if caller == &admin {
+            payment.merchant.require_auth();
             return;
         }
         if caller == &payment.merchant {
@@ -1512,13 +1613,12 @@ impl PaymentEscrowContract {
         recipient: &Address,
         amount: i128,
         asset_type: &AssetType,
-    ) {
+    ) -> Result<(), ContractError> {
         let token_addr = Self::token_address(env, asset_type);
-        token::Client::new(env, &token_addr).transfer(
-            &env.current_contract_address(),
-            recipient,
-            &amount,
-        );
+        token::Client::new(env, &token_addr)
+            .try_transfer(&env.current_contract_address(), recipient, &amount)
+            .map_err(|_| ContractError::TokenTransferFailed)?;
+        Ok(())
     }
 
     fn require_emergency_signer(env: &Env, signer: &Address) -> Result<(), ContractError> {
