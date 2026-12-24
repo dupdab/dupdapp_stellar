@@ -148,6 +148,32 @@ fn test_remove_pool_not_present_is_noop() {
 }
 
 #[test]
+fn test_health_check_reports_route_count_and_oracle_freshness() {
+    let (env, client, admin) = setup();
+    let pool = env.register(MockAmm, ());
+
+    // No routes yet, oracle price is current.
+    let now = env.ledger().timestamp();
+    let empty = client.health_check(&now);
+    assert_eq!(empty.route_count, 0);
+    assert!(empty.oracle_fresh);
+    assert_eq!(empty.oracle_age_seconds, 0);
+    assert_eq!(empty.max_oracle_age_seconds, DEFAULT_MAX_ORACLE_AGE_SECONDS);
+
+    // Adding a pool increases the route count.
+    client.add_pool(&admin, &pool);
+    let with_route = client.health_check(&now);
+    assert_eq!(with_route.route_count, 1);
+    assert!(with_route.oracle_fresh);
+
+    // A stale oracle price is reported as not fresh.
+    let stale = client.health_check(&now.saturating_sub(DEFAULT_MAX_ORACLE_AGE_SECONDS + 1));
+    assert_eq!(stale.route_count, 1);
+    assert!(!stale.oracle_fresh);
+    assert_eq!(stale.oracle_age_seconds, DEFAULT_MAX_ORACLE_AGE_SECONDS + 1);
+}
+
+#[test]
 #[should_panic(expected = "pool is not approved")]
 fn test_check_and_route_panics_for_unapproved_pool() {
     let (env, client, _admin) = setup();
@@ -511,6 +537,65 @@ fn test_set_max_oracle_age_non_admin_rejected() {
     assert_eq!(res, Err(Ok(Error::NotAdmin)));
 }
 
+// Issue #1781: route selection accounts for estimated Soroban instruction cost.
+#[test]
+fn test_select_best_route_prefers_cheaper_overall_route() {
+    let (_env, client, _admin) = setup();
+
+    // SorobanAMM has a marginally better raw rate (1.0000 vs 0.9990) but its
+    // default 50 bps cost adjustment makes it worse overall:
+    //   SorobanAMM: 10_000_000 * (1 - 0.0050) = 9_950_000
+    //   ClassicDEX:  9_990_000 * (1 - 0.0000) = 9_990_000
+    let route = client.select_best_route(&10_000_000, &9_990_000);
+    assert_eq!(route, Route::StellarClassicDEX);
+
+    // With the cost adjustment removed, the better raw rate wins again.
+    client.set_route_cost_bps(&_admin, &Route::SorobanAMM, &0);
+    let route = client.select_best_route(&10_000_000, &9_990_000);
+    assert_eq!(route, Route::SorobanAMM);
+}
+
+#[test]
+fn test_score_route_applies_fee_adjustment() {
+    let (_env, client, _admin) = setup();
+    assert_eq!(client.get_route_cost_bps(&Route::SorobanAMM), 50);
+    assert_eq!(client.get_route_cost_bps(&Route::StellarClassicDEX), 0);
+    assert_eq!(client.score_route(&Route::SorobanAMM, &10_000_000), 9_950_000);
+    assert_eq!(client.score_route(&Route::StellarClassicDEX, &10_000_000), 10_000_000);
+}
+
+// Issue #1782: total routing failure emits RoutingFailed with the tried routes.
+#[test]
+fn test_routing_failed_event_emitted_on_total_failure() {
+    use soroban_sdk::{testutils::Events, IntoVal, Symbol};
+    let (env, client, _admin) = setup();
+
+    let mut tried = Vec::new(&env);
+    tried.push_back(Route::SorobanAMM);
+    tried.push_back(Route::StellarClassicDEX);
+    let reason = Symbol::new(&env, "no_liquidity");
+
+    client.report_routing_failure(&42, &tried, &reason);
+
+    let expected = RoutingFailed {
+        payment_id: 42,
+        tried_routes: tried,
+        reason,
+    };
+    let events = env.events().all();
+    let found = events.iter().any(|(_, _, data)| data == expected.clone().into_val(&env));
+    assert!(found);
+}
+
+#[test]
+fn test_report_routing_failure_rejects_empty_routes() {
+    use soroban_sdk::Symbol;
+    let (env, client, _admin) = setup();
+    let empty: Vec<Route> = Vec::new(&env);
+    let res = client.try_report_routing_failure(&1, &empty, &Symbol::new(&env, "no_liquidity"));
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
 // Issue #1518: RouteSelected event carries route id, rate and amounts.
 #[test]
 fn test_route_selected_event_emitted() {
@@ -524,4 +609,35 @@ fn test_route_selected_event_emitted() {
     let events = env.events().all();
     let found = events.iter().any(|(_, _, data)| data == expected.clone().into_val(&env));
     assert!(found);
+}
+
+// Issue #1783: price feed address is admin-configurable behind a timelock.
+#[test]
+fn test_price_feed_update_with_timelock() {
+    use soroban_sdk::testutils::Ledger;
+    let (env, client, admin) = setup();
+    let feed = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+
+    assert_eq!(client.get_price_feed(), None);
+
+    client.set_price_feed(&admin, &feed, &100);
+    // Timelock has not elapsed yet.
+    let res = client.try_apply_price_feed_update(&admin);
+    assert_eq!(res, Err(Ok(Error::TimelockNotElapsed)));
+    assert_eq!(client.get_price_feed(), None);
+
+    env.ledger().set_timestamp(1_100);
+    let applied = client.apply_price_feed_update(&admin);
+    assert_eq!(applied, feed);
+    assert_eq!(client.get_price_feed(), Some(feed));
+}
+
+#[test]
+fn test_set_price_feed_non_admin_rejected() {
+    let (env, client, _admin) = setup();
+    let other = Address::generate(&env);
+    let feed = Address::generate(&env);
+    let res = client.try_set_price_feed(&other, &feed, &100);
+    assert_eq!(res, Err(Ok(Error::NotAdmin)));
 }
