@@ -50,9 +50,13 @@ env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
 
+# Runners are pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
+# moves "latest" to newer images, which can change preinstalled tools and
+# library versions and break the build without any repo change. Review the pin
+# annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -279,7 +283,7 @@ jobs:
     name: Testnet Integration Tests
     needs: deploy-testnet
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: dabdub_contracts
@@ -350,7 +354,7 @@ jobs:
   rollback-testnet:
     name: Rollback Testnet to known-good manifest
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.rollback_manifest != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -402,7 +406,7 @@ jobs:
     name: Tear Down Testnet Contracts
     needs: [deploy-testnet, testnet-integration]
     if: always() && github.ref == 'refs/heads/main' && needs.deploy-testnet.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
