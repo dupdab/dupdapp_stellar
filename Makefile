@@ -274,7 +274,7 @@ lint-fmt:
 	cargo fmt --all -- --check
 
 lint-audit:
-	cargo audit
+	cargo audit --deny high
 
 # Emit a Markdown table of contract WASM sizes for posting to a PR comment.
 # Columns: contract | current size | previous size | delta.

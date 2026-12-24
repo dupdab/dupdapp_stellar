@@ -212,15 +212,7 @@ impl FeeCalculatorContract {
             }
         }
 
-        // Fee is rounded UP (ceiling) so the platform is always favoured and a
-        // fractional-cents fee is never rounded down to zero. For positive
-        // `numerator` and `BPS_DENOMINATOR`, ceil(a / b) == (a + b - 1) / b.
-        let numerator = amount.checked_mul(fee_bps as i128).expect("overflow");
-        let mut fee = numerator
-            .checked_add(BPS_DENOMINATOR - 1)
-            .expect("overflow")
-            .checked_div(BPS_DENOMINATOR)
-            .expect("division failure");
+        let mut fee = Self::bps_fee_ceil(amount, fee_bps);
 
         let min_fee_from_bps = amount
             .checked_mul(min_fee_bps as i128)
@@ -280,6 +272,22 @@ impl FeeCalculatorContract {
         } else {
             data.volume_usdc
         }
+    }
+
+    /// Pure percentage-fee computation: `ceil(amount * fee_bps / 10_000)`.
+    ///
+    /// Fee is rounded UP (ceiling) so the platform is always favoured and a
+    /// fractional-cents fee is never rounded down to zero. For positive
+    /// `numerator` and `BPS_DENOMINATOR`, ceil(a / b) == (a + b - 1) / b.
+    /// Callers must ensure `amount <= MAX_AMOUNT_FOR_FEE` to avoid overflow.
+    fn bps_fee_ceil(amount: i128, fee_bps: u32) -> i128 {
+        amount
+            .checked_mul(fee_bps as i128)
+            .expect("overflow")
+            .checked_add(BPS_DENOMINATOR - 1)
+            .expect("overflow")
+            .checked_div(BPS_DENOMINATOR)
+            .expect("division failure")
     }
 
     fn require_admin(env: &Env, caller: &Address) {

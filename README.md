@@ -201,6 +201,7 @@ Grafana/Loki/Promtail configs under [`grafana/`](grafana/) and [`docker-compose.
 
 ## Docs
 
+- [Contributing guide](CONTRIBUTING.md) — branch naming, PR process, tests, and Rust style
 - [Mainnet deployment, recovery and on-call runbook](docs/deployment.md)
 - [Contract ABIs (JSON)](docs/abi/) — machine-readable call signatures for each contract
 - [Escrow upgrade procedure](docs/escrow_upgrade_procedure.md)

@@ -65,4 +65,93 @@ if [[ -d "$DEPLOYMENTS_DIR" ]]; then
   done
 fi
 
+# Initialization check (issue #1833)
+#
+# A contract can be deployed successfully yet never initialized (e.g. its
+# constructor/initialize call failed or was skipped). We probe each deployed
+# contract with a read-only entry point and fail if the contract reports an
+# uninitialized error.
+#
+# Inputs (all optional — the check is skipped when no contract IDs are given):
+#   DEPLOYED_CONTRACTS_ENV  path to a `name=contract_id` env file written by
+#                           the deploy workflow (default: deployed-contracts.env)
+#   STELLAR_NETWORK         network name passed to the stellar CLI (default: testnet)
+#   STELLAR_SOURCE          source account for the read-only call (default: deployer)
+# ---------------------------------------------------------------------------
+DEPLOYED_CONTRACTS_ENV="${DEPLOYED_CONTRACTS_ENV:-$REPO_ROOT/deployed-contracts.env}"
+STELLAR_NETWORK="${STELLAR_NETWORK:-testnet}"
+STELLAR_SOURCE="${STELLAR_SOURCE:-deployer}"
+
+# Read-only entry point per contract. Contracts that expose `get_version()`
+# are probed with it; the rest use their closest read-only getter.
+declare -A INIT_PROBE=(
+  [admin_auth]=get_version
+  [admin_timelock]=get_version
+  [payment_escrow]=get_version
+  [merchant_registry]=get_admin
+  [slippage_protection]=get_admin
+  [payment_request]=admin
+  [contract_registry]=admin
+  [batch_payments]=get_limits
+  [fee_calculator]=get_min_fee
+  [fee_distributor]=get_allowed_caller
+  [liquidity_router]=get_max_oracle_age_seconds
+  [rbac_access]=get_role
+  [reconciliation]=get_current_batch
+  [settlement_ledger]=get_settlement
+  [platform_stats]=get_stats_history
+  [stellar_confirmations]=get_version
+)
+
+verify_initialized() {
+  local name="$1"
+  local contract_id="$2"
+  local probe="${INIT_PROBE[$name]:-get_version}"
+  local output status
+
+  set +e
+  output="$(stellar contract invoke \
+    --id "$contract_id" \
+    --source "$STELLAR_SOURCE" \
+    --network "$STELLAR_NETWORK" \
+    -- "$probe" 2>&1)"
+  status=$?
+  set -e
+
+  if [ "$status" -ne 0 ] || printf '%s' "$output" | grep -qiE 'uninitialized|not initialized|NotInitialized'; then
+    echo "error: contract '$name' ($contract_id) is not initialized (probe: $probe)" >&2
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+  echo "  ok: $name ($contract_id) initialized"
+}
+
+if [ -f "$DEPLOYED_CONTRACTS_ENV" ]; then
+  echo "==> Verifying contract initialization state from $DEPLOYED_CONTRACTS_ENV"
+  if ! command -v stellar >/dev/null 2>&1; then
+    echo "error: stellar CLI is required to verify contract initialization" >&2
+    exit 1
+  fi
+  init_failed=0
+  while IFS='=' read -r key value; do
+    [ -n "${key:-}" ] || continue
+    case "$key" in
+      *_id) ;;
+      *) continue ;;
+    esac
+    name="${key%_id}"
+    [ -n "${value:-}" ] || continue
+    if ! verify_initialized "$name" "$value"; then
+      init_failed=1
+    fi
+  done < "$DEPLOYED_CONTRACTS_ENV"
+  if [ "$init_failed" -ne 0 ]; then
+    echo "error: one or more contracts are deployed but not initialized" >&2
+    exit 1
+  fi
+else
+  echo "==> Skipping initialization check (no $DEPLOYED_CONTRACTS_ENV found)"
+fi
+fi
+
 echo "==> Deployment verification passed."

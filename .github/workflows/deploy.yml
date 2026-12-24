@@ -12,6 +12,9 @@ name: Deploy
 #
 # Partial-failure states and what to do:
 #   * build-wasm fails            -> nothing deployed; fix and re-run. No rollback.
+#   * verify-wasm-reproducibility fails -> the two parallel WASM builds produced
+#       different SHA-256 hashes; nothing is deployed. Fix the toolchain/flags
+#       (see docs/reproducible-builds.md) and re-run. No rollback.
 #   * deploy-testnet fails midway -> some contracts deployed, others not.
 #       The manifest step is skipped, so the last good manifest is untouched.
 #       Run the "Rollback" workflow (workflow_dispatch) against the previous
@@ -49,10 +52,130 @@ on:
 env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
+  # Reproducible WASM builds (issue #1801). The toolchain is pinned to the
+  # same version as rust-toolchain.toml / ci.yml, and the build is forced to
+  # be deterministic: no incremental artifacts, no debug info, one codegen
+  # unit, and absolute paths remapped so no machine-specific metadata leaks
+  # into the binary. See docs/reproducible-builds.md.
+  RUST_TOOLCHAIN: "1.82.0"
+  WASM_TARGET: wasm32v1-none
+  CARGO_TERM_COLOR: never
+  SOURCE_DATE_EPOCH: "0"
 
+# Runners are pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
+# moves "latest" to newer images, which can change preinstalled tools and
+# library versions and break the build without any repo change. Review the pin
+# annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
 jobs:
-  deploy:
+  # -----------------------------------------------------------------------
+  # Reproducible WASM build verification (issue #1801).
+  # The same source is built twice in two independent, parallel jobs. Each
+  # job uploads the SHA-256 hashes of every produced WASM; the
+  # `verify-wasm-reproducibility` job compares them and fails the pipeline on
+  # any mismatch.
+  # -----------------------------------------------------------------------
+  build-wasm-a:
+    name: Build WASM (reproducibility run A)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dabdub_contracts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Build WASM (deterministic flags)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$WASM_TARGET" \
+            --config 'profile.release.codegen-units=1' \
+            --config 'profile.release.debug=0' \
+            --config 'profile.release.incremental=false'
+          sha256sum target/"$WASM_TARGET"/release/*.wasm | sort -k2 \
+            > wasm-hashes-a.txt
+          cat wasm-hashes-a.txt
+
+      - name: Upload WASM hashes (run A)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-hashes-a
+          path: dabdub_contracts/wasm-hashes-a.txt
+          retention-days: 7
+
+  build-wasm-b:
+    name: Build WASM (reproducibility run B)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dabdub_contracts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Build WASM (deterministic flags)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$WASM_TARGET" \
+            --config 'profile.release.codegen-units=1' \
+            --config 'profile.release.debug=0' \
+            --config 'profile.release.incremental=false'
+          sha256sum target/"$WASM_TARGET"/release/*.wasm | sort -k2 \
+            > wasm-hashes-b.txt
+          cat wasm-hashes-b.txt
+
+      - name: Upload WASM hashes (run B)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-hashes-b
+          path: dabdub_contracts/wasm-hashes-b.txt
+          retention-days: 7
+
+  verify-wasm-reproducibility:
+    name: Verify WASM reproducibility
+    needs: [build-wasm-a, build-wasm-b]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download WASM hashes (run A)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-hashes-a
+          path: hashes-a
+
+      - name: Download WASM hashes (run B)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-hashes-b
+          path: hashes-b
+
+      - name: Compare SHA-256 hashes
+        run: |
+          set -euo pipefail
+          if [ ! -s hashes-a/wasm-hashes-a.txt ] || [ ! -s hashes-b/wasm-hashes-b.txt ]; then
+            echo "::error::One or both WASM hash lists are empty; nothing was built."
+            exit 1
+          fi
+          if ! diff -u hashes-a/wasm-hashes-a.txt hashes-b/wasm-hashes-b.txt; then
+            echo "::error::WASM builds are not reproducible: SHA-256 hashes differ between the two parallel builds."
+            exit 1
+          fi
+          echo "WASM builds are reproducible: all SHA-256 hashes match."
+          cat hashes-a/wasm-hashes-a.txt
+
+  deploy:
+    needs: [verify-wasm-reproducibility]
+    # A manual rollback run must not be blocked by the reproducibility gate.
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.rollback_manifest == ''
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -141,13 +264,13 @@ jobs:
           deploy_contract slippage_protection   wasm/slippage_protection.wasm
           deploy_contract stellar_confirmations wasm/stellar_confirmations.wasm
           deploy_contract payment_request       wasm/payment_request.wasm
-          deploy_contract merchant_registry     wasm/merchant_registry.wasm
           deploy_contract batch_payments        wasm/batch_payments.wasm
           deploy_contract fee_calculator         wasm/fee_calculator.wasm
 
           # --- with constructor ----------------------------------------------
           deploy_contract admin_auth wasm/admin_auth.wasm -- "$DEPLOY_ADMIN"
           deploy_contract admin_timelock wasm/admin_timelock.wasm -- "$DEPLOY_ADMIN"
+          deploy_contract merchant_registry wasm/merchant_registry.wasm -- "$DEPLOY_ADMIN" "$XLM_TOKEN"
           deploy_contract rbac_access wasm/rbac_access.wasm -- "$RBAC_SUPER_ADMIN"
           deploy_contract multisig_admin wasm/multisig_admin.wasm -- \
             "$MULTISIG_ADMIN_1" "$MULTISIG_ADMIN_2" "$MULTISIG_ADMIN_3"
@@ -179,6 +302,14 @@ jobs:
             echo "stellar_confirmations_id=$stellar_confirmations_id"
           } > deployed-contracts.env
 
+      - name: Verify contract initialization state
+        run: |
+          set -euo pipefail
+          DEPLOYED_CONTRACTS_ENV=deployed-contracts.env \
+            STELLAR_NETWORK=testnet \
+            STELLAR_SOURCE=deployer \
+            bash scripts/verify-deployment.sh
+
       - name: Upload deployed contract IDs
         uses: actions/upload-artifact@v4
         with:
@@ -187,6 +318,58 @@ jobs:
           retention-days: 1
 
       # ------------------------------------------------------------------
+      # Post-deploy smoke test (issue #1846). Calls the read-only get_version()
+      # entry point on each deployed contract that exposes it and fails the
+      # job on any error or unexpected version. Runs before the manifest is
+      # written, so a failed smoke test never records a known-good manifest.
+      # Contracts without a version getter are not checked here.
+      # ------------------------------------------------------------------
+      - name: Smoke test deployed contracts
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1091
+          source deployed-contracts.env
+          set +a
+          # Every contract below initialises its version to 1 in its constructor
+          # (or init), so a fresh deploy must report exactly this value.
+          EXPECTED_VERSION=1
+          SMOKE_CONTRACTS="admin_auth admin_timelock payment_escrow"
+          failed=0
+          err_file=$(mktemp)
+          for name in $SMOKE_CONTRACTS; do
+            var="${name}_id"
+            id="${!var:-}"
+            if [ -z "$id" ]; then
+              echo "::error::Smoke test: no deployed ID recorded for $name"
+              failed=1
+              continue
+            fi
+            # --network matches the network used by deploy_contract above.
+            if ! got=$(stellar contract invoke \
+              --id "$id" \
+              --source deployer \
+              --network testnet \
+              --send=no \
+              -- get_version 2>"$err_file"); then
+              echo "::error::Smoke test: get_version() failed for $name ($id): $(cat "$err_file")"
+              failed=1
+              continue
+            fi
+            got=$(printf '%s' "$got" | tail -1 | tr -d '[:space:]"')
+            if [ "$got" != "$EXPECTED_VERSION" ]; then
+              echo "::error::Smoke test: $name ($id) reported version '$got', expected '$EXPECTED_VERSION'"
+              failed=1
+              continue
+            fi
+            echo "Smoke test passed: $name ($id) version $got"
+          done
+          rm -f "$err_file"
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Post-deploy smoke test failed; do not promote this deploy"
+            exit 1
+          fi
+
       # Post-deployment verification: every contract ID written to
       # deployments/*.json must exist on-chain. Fails the workflow when a
       # written ID does not pass verify-deployment.sh.
@@ -293,7 +476,7 @@ jobs:
     name: Testnet Integration Tests
     needs: deploy-testnet
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: dabdub_contracts
@@ -368,7 +551,7 @@ jobs:
   rollback-testnet:
     name: Rollback Testnet to known-good manifest
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.rollback_manifest != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -420,7 +603,7 @@ jobs:
     name: Tear Down Testnet Contracts
     needs: [deploy-testnet, testnet-integration]
     if: always() && github.ref == 'refs/heads/main' && needs.deploy-testnet.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -476,3 +659,77 @@ jobs:
           # match before re-deploying, so we never restore an unexpected build.
           echo "Restoring manifest for commit $(jq -r .commit manifest/deploy-manifest.json)"
           jq -r '.contracts | to_entries[] | "\(.key) \(.value.wasm_sha256)"' manifest/deploy-manifest.json
+
+  # -----------------------------------------------------------------------
+  # Publish a GitHub Release for every version tag (v*) so each deployment is
+  # recorded on the repository's Releases page, not only in CI logs (#1845).
+  # Release notes are the matching `## [<version>]` section of CHANGELOG.md;
+  # the optimised WASMs and their SHA-256 sums are attached as assets.
+  # -----------------------------------------------------------------------
+  github-release:
+    name: Create GitHub Release
+    needs: deploy
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+
+      - name: Install wasm-opt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binaryen
+
+      - name: Build optimised WASM
+        working-directory: dabdub_contracts
+        run: |
+          set -euo pipefail
+          cargo build --locked --target wasm32v1-none --release --workspace
+          mkdir -p ../release-assets
+          for wasm in target/wasm32v1-none/release/*.wasm; do
+            wasm-opt -Oz --output "../release-assets/$(basename "$wasm")" "$wasm"
+          done
+          # Fail if the build produced no contracts.
+          ls ../release-assets/*.wasm > /dev/null
+
+      - name: Write SHA-256 sums
+        working-directory: release-assets
+        run: sha256sum *.wasm > SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          awk -v hdr="## [${VERSION}]" '
+            index($0, hdr) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no '## [${VERSION}]' section with content"
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          assets=(release-assets/*.wasm release-assets/SHA256SUMS)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Re-run of the same tag: refresh notes and assets in place.
+            gh release edit "$TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "DupDub contracts ${TAG}" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi

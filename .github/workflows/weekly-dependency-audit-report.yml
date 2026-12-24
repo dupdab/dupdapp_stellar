@@ -10,10 +10,14 @@ permissions:
   contents: read
   issues: write
 
+# Runner is pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
+# moves "latest" to newer images, which can change preinstalled tools and
+# library versions and break the build without any repo change. Review the pin
+# annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
 jobs:
   audit:
     name: Dependency audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
