@@ -2,7 +2,7 @@
 
 use crate::{
     MerkleProofNode, ReconciliationCompletedEvent, ReconciliationContract,
-    ReconciliationContractClient, ReconciliationSubmittedEvent,
+    ReconciliationContractClient, ReconciliationPassedEvent, ReconciliationSubmittedEvent,
 };
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
@@ -161,6 +161,28 @@ fn test_complete_reconciliation_emits_reconciliation_completed_event() {
     assert_eq!(payload.run_id, run_id);
     assert_eq!(payload.discrepancies_found, discrepancies_found);
     assert_eq!(payload.timestamp, 1_730_000_000);
+}
+
+#[test]
+fn test_clean_run_emits_reconciliation_passed_event() {
+    let (env, client, admin) = setup_env();
+    env.ledger().set_sequence_number(89);
+    env.ledger().set_timestamp(1_740_000_000);
+
+    let run_id = 7u32;
+    let payments_checked = 42u32;
+    client.emit_reconciliation_passed(&admin, &run_id, &payments_checked);
+
+    let all_events = env.events().all();
+    let event = all_events.last().unwrap();
+
+    let expected_topic = ("RECONCILIATION", "passed").into_val(&env);
+    assert_eq!(event.1, expected_topic);
+
+    let payload = ReconciliationPassedEvent::try_from_val(&env, &event.2).unwrap();
+    assert_eq!(payload.run_id, run_id);
+    assert_eq!(payload.payments_checked, payments_checked);
+    assert_eq!(payload.timestamp, 1_740_000_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,4 +394,56 @@ fn test_reconciliation_with_max_u128_amount() {
     ];
     assert!(client.verify_settlement(&max_payment, &wrong));
     assert!(!client.verify_settlement_proof(&batch_id, &max_payment, &wrong));
+}
+
+// ---------------------------------------------------------------------------
+// Fee distribution cross-check (#1777)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_fee_distribution_check_flags_balanced_period() {
+    let (env, client, admin) = setup_env();
+
+    let check = client.check_fee_distribution(&admin, &10_000, &10_000, &0);
+    assert_eq!(check.settlement_fees, 10_000);
+    assert_eq!(check.distributed_fees, 10_000);
+    assert_eq!(check.undistributed_fees, 0);
+    assert!(check.balanced);
+}
+
+#[test]
+fn test_fee_distribution_check_flags_undistributed_fees() {
+    let (env, client, admin) = setup_env();
+
+    // Distributed fees match settlement fees, but fees remain undistributed
+    // after the reconciliation window: this must be flagged.
+    let check = client.check_fee_distribution(&admin, &10_000, &10_000, &250);
+    assert_eq!(check.undistributed_fees, 250);
+    assert!(!check.balanced);
+
+    let all_events = env.events().all();
+    let event = all_events.last().unwrap();
+    let expected_topic = ("RECONCILIATION", "fee_discrepancy").into_val(&env);
+    assert_eq!(event.1, expected_topic);
+}
+
+#[test]
+fn test_fee_distribution_check_flags_distributed_mismatch() {
+    let (env, client, admin) = setup_env();
+
+    // Distributed fees fall short of settlement fees: fee leakage.
+    let check = client.check_fee_distribution(&admin, &10_000, &9_500, &0);
+    assert_eq!(check.settlement_fees, 10_000);
+    assert_eq!(check.distributed_fees, 9_500);
+    assert!(!check.balanced);
+}
+
+#[test]
+fn test_fee_distributor_address_is_configurable() {
+    let (env, client, admin) = setup_env();
+
+    assert!(client.get_fee_distributor().is_none());
+    let distributor = Address::generate(&env);
+    client.set_fee_distributor(&admin, &distributor);
+    assert_eq!(client.get_fee_distributor().unwrap(), distributor);
 }

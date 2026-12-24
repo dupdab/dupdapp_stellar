@@ -99,7 +99,38 @@ fn test_record_and_get() {
     assert_eq!(r.fee, 200);
     assert_eq!(r.net, 9_800);
     assert_eq!(r.timestamp, 1_700_000_000u64);
-    assert_eq!(r.fiat_currency, currency(&env, "NGN"));
+    assert_eq!(r.currency, currency(&env, "NGN"));
+}
+
+// ── ledger sequence + wall-clock timestamp stored for audit ──────────────────
+
+#[test]
+fn test_record_stores_ledger_sequence_and_timestamp() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 4_242;
+        l.timestamp = 1_750_000_000;
+    });
+
+    client.record_settlement(
+        &admin,
+        &pid(&env, 6),
+        &merchant,
+        &10_000,
+        &200,
+        &9_800,
+        &1_700_000_000u64,
+        &fiat_ref(&env, "LEDGER"),
+        &currency(&env, "NGN"),
+    );
+
+    let r = client.get_settlement(&pid(&env, 6));
+    assert_eq!(r.ledger_sequence, 4_242u32);
+    assert_eq!(r.ledger_timestamp, 1_750_000_000u64);
+    // Caller-supplied timestamp is preserved alongside the ledger timestamp.
+    assert_eq!(r.timestamp, 1_700_000_000u64);
 }
 
 // ── administration ──────────────────────────────────────────────────────────
@@ -281,6 +312,18 @@ fn test_escrow_check_rejects_amount_above_release_amount() {
 }
 
 #[test]
+fn test_escrow_check_rejects_unknown_payment() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    let escrow_id = env.register(payment_escrow::PaymentEscrowContract, ());
+    client.set_payment_escrow_contract(&admin, &escrow_id);
+
+    let result = record_checked(&client, &admin, &env, 134, &merchant, 5_000);
+    assert_eq!(result, Err(Error::PaymentNotFound));
+    assert_eq!(client.settlement_count(&merchant), 0);
+}
+
+#[test]
 #[should_panic(expected = "not admin")]
 fn test_record_settlement_unauthorized_caller_panics() {
     let (env, _admin, client) = setup();
@@ -344,6 +387,33 @@ fn test_configured_fee() {
     assert_eq!(r.net, 7_840);
 }
 
+// ── fee rate is persisted and net is verifiable from stored values ───────────
+
+#[test]
+fn test_fee_rate_bps_stored_and_net_verifiable() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+
+    client.record_settlement(
+        &admin,
+        &pid(&env, 6),
+        &merchant,
+        &10_000,
+        &200,
+        &9_800,
+        &1_700_000_000u64,
+        &fiat_ref(&env, "RATE"),
+        &currency(&env, "NGN"),
+    );
+
+    let r = client.get_settlement(&pid(&env, 6));
+    assert_eq!(r.fee_rate_bps, 200);
+    // net = gross - (gross * fee_rate_bps / 10000), recomputed from stored values.
+    let expected_net = r.amount - (r.amount * r.fee_rate_bps as i128 / 10_000);
+    assert_eq!(r.net, expected_net);
+    assert_eq!(r.net, 9_800);
+}
+
 // ── pagination ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -402,6 +472,37 @@ fn test_get_unknown_panics() {
     let (env, _admin, client) = setup();
     let result = client.try_get_settlement(&pid(&env, 99));
     assert!(result.is_err());
+}
+
+// ── settlement dispute ────────────────────────────────────────────────────────
+
+#[test]
+fn test_flag_settlement_disputed() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    record(&client, &admin, &env, 71, &merchant, 10_000, 200);
+
+    assert!(!client.is_settlement_disputed(&pid(&env, 71)));
+
+    client.flag_settlement_disputed(&admin, &pid(&env, 71), &fiat_ref(&env, "wrong amount"));
+
+    let dispute = client.get_settlement_dispute(&pid(&env, 71)).unwrap();
+    assert_eq!(dispute.payment_id, pid(&env, 71));
+    assert_eq!(dispute.reason, fiat_ref(&env, "wrong amount"));
+    assert!(!dispute.resolved);
+    assert!(client.is_settlement_disputed(&pid(&env, 71)));
+    // The original record stays readable and unchanged.
+    assert_eq!(client.get_settlement(&pid(&env, 71)).amount, 10_000);
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn test_flag_settlement_disputed_unauthorized_caller_panics() {
+    let (env, admin, client) = setup();
+    let merchant = Address::generate(&env);
+    let caller = Address::generate(&env);
+    record(&client, &admin, &env, 72, &merchant, 10_000, 200);
+    client.flag_settlement_disputed(&caller, &pid(&env, 72), &fiat_ref(&env, "nope"));
 }
 
 // ── settlement reversal ───────────────────────────────────────────────────────
