@@ -9,6 +9,7 @@
     {
       "id": 1,
       "title": "Cache Lookups by Key Pattern (req/s)",
+      "description": "Cache lookup rate per key pattern, split by hit/miss result.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
@@ -29,6 +30,7 @@
     {
       "id": 2,
       "title": "Exchange Rate Cache Hit Rate",
+      "description": "Hit ratio for exchange-rate cache lookups over time. Red below 80%, green at or above 90%.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 8, "w": 16, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
@@ -58,6 +60,7 @@
     {
       "id": 3,
       "title": "Exchange Rate Cache Hit Rate (Current)",
+      "description": "Current exchange-rate cache hit ratio as a single stat.",
       "type": "stat",
       "gridPos": { "x": 16, "y": 8, "w": 8, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },

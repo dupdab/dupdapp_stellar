@@ -7,6 +7,12 @@ import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom
  */
 export const SOROBAN_INDEXER_LAG_THRESHOLD = 1000;
 
+/**
+ * Default number of ledgers the indexer may fall behind the chain head before
+ * the `soroban_indexer_ledger_gap` alert fires (issue #1818).
+ */
+export const SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD = 500;
+
 interface RpcEvent {
   pagingToken: string;
   type: string;
@@ -115,6 +121,14 @@ export class SorobanEventsService {
     registers: [this.registry],
   });
 
+  private readonly sorobanIndexerLedgerGap = new Gauge({
+    name: 'soroban_indexer_ledger_gap',
+    help: 'Ledger gap between the last indexed ledger and the current ledger height',
+    registers: [this.registry],
+  });
+
+  private ledgerGapThreshold = SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD;
+
   constructor(
     config: ConfigService,
     @InjectRepository(SorobanIndexedEvent)
@@ -141,6 +155,15 @@ export class SorobanEventsService {
     this.initialLedger = initialLedger;
     this.network = config.get<string>('STELLAR_NETWORK') ?? 'testnet';
     this.adminAlertWebhookUrl = config.get<string>('ADMIN_ALERT_WEBHOOK_URL');
+
+    const ledgerGapThreshold = Number(
+      config.get<string>('SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD') ??
+        SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD,
+    );
+    if (!Number.isSafeInteger(ledgerGapThreshold) || ledgerGapThreshold < 1) {
+      throw new Error('SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD must be a positive integer');
+    }
+    this.ledgerGapThreshold = ledgerGapThreshold;
   }
 
   /**
@@ -166,10 +189,17 @@ export class SorobanEventsService {
   recordIndexerProgress(indexedLedger: number, currentLedger: number): void {
     const lag = Math.max(0, currentLedger - indexedLedger);
     this.sorobanIndexerLagLedgers.set(lag);
+    this.sorobanIndexerLedgerGap.set(lag);
 
     if (indexedLedger < currentLedger - SOROBAN_INDEXER_LAG_THRESHOLD) {
       this.logger.warn(
         `Soroban event indexer is behind: indexed_ledger=${indexedLedger} current_ledger=${currentLedger} lag=${lag} (threshold=${SOROBAN_INDEXER_LAG_THRESHOLD})`,
+      );
+    }
+
+    if (lag > this.ledgerGapThreshold) {
+      this.logger.warn(
+        `Soroban indexer ledger gap exceeded: last_indexed_ledger=${indexedLedger} current_ledger=${currentLedger} gap=${lag} (threshold=${this.ledgerGapThreshold})`,
       );
     }
   }
@@ -386,7 +416,9 @@ export class SorobanEventsService {
         state.latestLedger = result.latestLedger;
         state.cursorStartLedger = null;
         state.pagingCursor = null;
+        state.indexedLedger = result.latestLedger;
         await this.states.save(state);
+        this.recordIndexerProgress(state.indexedLedger, result.latestLedger);
         return;
       }
 
