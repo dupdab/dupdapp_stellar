@@ -2,11 +2,18 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100; // 1%
-const DEFAULT_TWAP_WINDOW: u32 = 10; // ledgers
+const MIN_TWAP_WINDOW: u32 = 12; // ledgers (~1 minute at 5s/ledger)
+const DEFAULT_TWAP_WINDOW: u32 = 12; // ledgers
 const MAX_TWAP_WINDOW: u32 = 1_000; // ledgers
+
+#[contracterror]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    TwapWindowTooShort = 1,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -30,6 +37,12 @@ struct SlippageExceededEvent {
     expected: i128,
     actual: i128,
     max_bps: u32,
+}
+
+#[contracttype]
+struct SlippageNearLimitEvent {
+    actual_slippage_bps: u32,
+    limit_bps: u32,
 }
 
 #[contracttype]
@@ -206,11 +219,20 @@ impl SlippageProtectionContract {
     }
 
     /// Admin: set the TWAP window (in ledgers) used for slippage reference
-    /// prices. Must be between 1 and MAX_TWAP_WINDOW ledgers.
-    pub fn set_twap_window(env: Env, caller: soroban_sdk::Address, window: u32) {
+    /// prices. Must be between MIN_TWAP_WINDOW and MAX_TWAP_WINDOW ledgers.
+    /// A window shorter than MIN_TWAP_WINDOW degenerates to a spot price and
+    /// is rejected with `Error::TwapWindowTooShort`.
+    pub fn set_twap_window(
+        env: Env,
+        caller: soroban_sdk::Address,
+        window: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
-        if window == 0 || window > MAX_TWAP_WINDOW {
+        if window < MIN_TWAP_WINDOW {
+            return Err(Error::TwapWindowTooShort);
+        }
+        if window > MAX_TWAP_WINDOW {
             panic!("window out of bounds");
         }
 
@@ -224,6 +246,7 @@ impl SlippageProtectionContract {
                 new_window: window,
             },
         );
+        Ok(())
     }
 
     /// Admin: returns the global max slippage (bps). Emits a `ConfigQueried`
@@ -381,6 +404,18 @@ impl SlippageProtectionContract {
                 },
             );
             panic!("SlippageExceeded");
+        }
+
+        // Near-miss: passed, but deviation is above 80% of the limit.
+        // Computed in u64 so `deviation_bps * 100` cannot overflow.
+        if (deviation_bps as u64) * 100 > (max_bps as u64) * 80 {
+            env.events().publish(
+                ("SLIPPAGE", "near_limit"),
+                SlippageNearLimitEvent {
+                    actual_slippage_bps: deviation_bps,
+                    limit_bps: max_bps,
+                },
+            );
         }
     }
 }

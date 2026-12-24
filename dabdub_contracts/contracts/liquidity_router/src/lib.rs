@@ -109,6 +109,8 @@ pub enum Error {
     RouteDisabled = 4,
     // Issue #1517
     OraclePriceTooOld = 5,
+    // Issue #1861: Every configured route was tried and none was available
+    NoRouteAvailable = 6,
 }
 
 // Issue #1517: Default max oracle age (5 minutes) used until the admin configures one.
@@ -266,7 +268,7 @@ impl LiquidityRouter {
         // Verify caller is the admin
         let stored_admin: Address = env
             .storage()
-            .persistent()
+            .instance()
             .get(&DataKey::Admin)
             .expect("admin not set");
         if admin != stored_admin {
@@ -505,6 +507,21 @@ impl LiquidityRouter {
             return Err(Error::OraclePriceTooOld);
         }
         Ok(())
+    }
+
+    /// Issue #1861: Walks `routes` in priority order and returns the first one
+    /// whose circuit breaker is closed, so a failing route falls through to the
+    /// next configured route. Every configured route is tried before giving up;
+    /// `Error::NoRouteAvailable` is returned only when all of them are unusable.
+    /// Failed routes are reported via `record_route_failure` so the
+    /// circuit-breaker state used here stays current.
+    pub fn select_route_with_fallback(env: Env, routes: Vec<Route>) -> Result<Route, Error> {
+        for route in routes.iter() {
+            if !Self::is_route_disabled(env.clone(), route.clone()) {
+                return Ok(route);
+            }
+        }
+        Err(Error::NoRouteAvailable)
     }
 
     /// Issue #1516: Whether the circuit breaker for `route` is open.
