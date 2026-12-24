@@ -2,7 +2,9 @@
 
 extern crate std;
 
-use crate::{AssetType, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus};
+use crate::{
+    AssetType, ContractError, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus,
+};
 use merchant_registry::{MerchantRegistryContract, MerchantRegistryContractClient};
 use proptest::prelude::*;
 use soroban_sdk::{
