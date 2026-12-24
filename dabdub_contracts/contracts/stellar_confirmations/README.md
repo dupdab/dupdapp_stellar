@@ -68,7 +68,7 @@ Both `settling` and `failed` are **terminal states**. A settling payment cannot 
 
 | Topic | Data |
 |---|---|
-| `("STELLAR_CONFS", "confirmation_recorded")` | `{ payment_id, ledger_seq, confirmations, required }` |
+| `("STELLAR_CONFS", "confirmation_recorded")` | `ConfirmationRecorded { tx_hash, payment_id, confirmed_at }` |
 | `("STELLAR_CONFS", "settlement_authorised")` | `{ payment_id, ledger_seq, amount, merchant }` |
 | `("STELLAR_CONFS", "confirmation_failed")` | `{ payment_id, confirmations, required }` |
 

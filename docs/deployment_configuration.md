@@ -97,7 +97,13 @@ fees. `…_MIN_FEE_BPS` configures the minimum rate used by `fee_calculator`.
 do not take Soroban constructor arguments. Deployment initializes them with
 follow-up calls; `batch_payments` additionally requires its amount limits.
 
-## Deployment Order
+`merchant_registry` takes `--xlm_token` (the native XLM Stellar Asset Contract
+address, `XLM_TOKEN`) so it can read merchant XLM balances at registration.
+Registration requires the merchant's Stellar account to hold a native XLM
+balance strictly greater than 2 XLM (20,000,000 stroops); otherwise
+`register_merchant` fails with `Error::InsufficientXlmBalance`.
+
+## Deploy order
 
 Contracts must be deployed in the order below. Each entry lists the contracts
 that must already exist before it can be deployed, because their addresses are

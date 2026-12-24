@@ -144,6 +144,10 @@ deploy_contract() {
     exit 1
   fi
   save_contract_id "$name" "$contract_id"
+  if ! stellar contract info --id "$contract_id" --network testnet >/dev/null 2>&1; then
+    echo "error: deployed contract ID $contract_id for $name was not found on-chain" >&2
+    exit 1
+  fi
 }
 
 invoke_contract() {
@@ -175,7 +179,7 @@ invoke_contract "$batch_payments_id" init \
 
 deploy_contract admin_auth admin_auth --super_admin "$DEPLOY_ADMIN"
 deploy_contract admin_timelock admin_timelock --admin "$DEPLOY_ADMIN"
-deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN"
+deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN" --xlm_token "$XLM_TOKEN"
 deploy_contract reconciliation reconciliation --admin "$DEPLOY_ADMIN"
 deploy_contract settlement_ledger settlement_ledger --admin "$DEPLOY_ADMIN"
 deploy_contract slippage_protection slippage_protection --admin "$DEPLOY_ADMIN"
@@ -231,3 +235,7 @@ done
 
 echo "All 17 contracts deployed to $RPC_URL"
 echo "Contract IDs recorded in $DEPLOYMENTS_FILE"
+
+echo "Verifying recorded contract IDs against the network..."
+DEPLOYMENTS_DIR="$(dirname "$DEPLOYMENTS_FILE")" STELLAR_NETWORK=testnet \
+  bash "$ROOT_DIR/scripts/verify-deployment.sh"
