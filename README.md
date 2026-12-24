@@ -137,11 +137,61 @@ CLI key store, be funded on testnet, and have an address matching
 `DEPLOY_ADMIN`, because deployment initializes admin-controlled contracts and
 registers the resulting IDs.
 
-The command writes each deployed contract ID to
-[`deployments/testnet.json`](deployments/testnet.json) as soon as deployment
-succeeds. A failed run leaves the IDs from its completed deployments available
-for inspection; rerunning starts a new deployment and replaces that file. Keep
-the deployer key out of environment files committed to the repository.
+The command writes each deployed contract ID and the SHA-256 hash of the WASM
+that was deployed to [`deployments/testnet.json`](deployments/testnet.json) as
+soon as deployment succeeds. A failed run leaves the entries from its completed
+deployments available for inspection; rerunning starts a new deployment and
+replaces that file. Keep the deployer key out of environment files committed to
+the repository.
+
+## Verifying the deployed contracts
+
+Each deployment manifest under [`deployments/`](deployments/) records the
+contract ID and the `wasm_sha256` hash of the deployed WASM for every contract:
+
+```json
+{
+  "contracts": {
+    "payment_escrow": {
+      "contract_id": "C...",
+      "wasm_sha256": "<64-character hex SHA-256>"
+    }
+  }
+}
+```
+
+To verify that the deployed WASM matches the source in this repository:
+
+1. Check out the commit or tag recorded for the deployment.
+2. Build the optimized contracts from the pinned toolchain and locked
+   dependencies:
+
+   ```sh
+   make build-optimised
+   ```
+
+3. Compare the hashes recorded in the deployment manifests with the built
+   artifacts:
+
+   ```sh
+   bash scripts/verify-deployment.sh
+   ```
+
+   The script computes the SHA-256 of each
+   `dabdub_contracts/target/wasm32v1-none/release/<contract>.wasm` and fails if
+   a recorded deployment is missing a hash, the WASM is missing, or the hashes
+   differ. CI runs the same check on every pull request and merge.
+
+4. Optionally confirm the on-chain executable hash for a contract directly:
+
+   ```sh
+   stellar contract info --id <CONTRACT_ID> --network <testnet|mainnet>
+   ```
+
+   The reported WASM hash must equal the manifest's `wasm_sha256` and the hash
+   of the locally built WASM file. If you are on a different commit or
+   toolchain, rebuild from the recorded commit rather than trusting a local
+   binary.
 
 ### Soroban contract events
 
