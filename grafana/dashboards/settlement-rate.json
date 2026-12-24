@@ -9,6 +9,7 @@
     {
       "id": 1,
       "title": "Settlement Success Rate",
+      "description": "Percentage of settlements completed successfully over the last 5 minutes. Alerts below 90%.",
       "type": "gauge",
       "gridPos": { "x": 0, "y": 0, "w": 8, "h": 8 },
       "targets": [
@@ -51,6 +52,7 @@
     {
       "id": 2,
       "title": "Settlements by Status Over Time",
+      "description": "Settlement throughput per status (completed, failed, pending) over time.",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 0, "w": 16, "h": 8 },
       "targets": [
@@ -67,6 +69,7 @@
     {
       "id": 3,
       "title": "Failed Settlements (1h)",
+      "description": "Total failed settlements in the last hour. Yellow at 5, red at 20.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 8, "w": 6, "h": 4 },
       "targets": [
