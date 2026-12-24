@@ -135,6 +135,9 @@ pub enum DataKey {
     Reentrancy,
     MaxDisputeWindowLedgers,
     MaxTtlLedgers,
+    /// Set once `DisputeResolutionDeadlinePassed` has been emitted for a
+    /// payment (issue #1836), so the event fires at most once per dispute.
+    DisputeDeadlineEmitted(BytesN<32>),
 }
 
 #[contracttype]
@@ -165,6 +168,16 @@ pub struct PaymentExpiredEvent {
     pub payment_id: BytesN<32>,
     pub merchant_id: Address,
     pub amount: i128,
+}
+
+/// Emitted once when a dispute's resolution deadline has passed without an
+/// admin ruling (issue #1836). The backend indexer listens for this event to
+/// auto-escalate the dispute to a senior reviewer.
+#[contracttype]
+pub struct DisputeResolutionDeadlinePassedEvent {
+    pub payment_id: BytesN<32>,
+    pub opened_at: u32,
+    pub deadline_at: u32,
 }
 
 #[contracttype]
@@ -957,6 +970,43 @@ impl PaymentEscrowContract {
             ("ESCROW", "EscrowClosed"),
             EscrowClosedEvent {
                 payment_id: payment_id.clone(),
+            },
+        );
+    }
+
+    /// Emits `DisputeResolutionDeadlinePassed { payment_id, opened_at, deadline_at }`
+    /// once the admin resolution deadline has passed without a ruling (issue #1836).
+    /// Anyone may call this. It moves no funds and is idempotent: repeated calls
+    /// after the first emission are no-ops. Funds are still returned via
+    /// `auto_resolve_dispute`.
+    pub fn emit_dispute_deadline_passed(env: Env, payment_id: BytesN<32>) {
+        let payment = Self::get_payment(env.clone(), payment_id.clone());
+        if payment.status != PaymentStatus::Disputed {
+            panic!("Dispute is not open");
+        }
+        if env.ledger().sequence() <= payment.dispute_resolution_deadline {
+            panic!("Dispute resolution deadline has not passed");
+        }
+
+        let emitted_key = DataKey::DisputeDeadlineEmitted(payment_id.clone());
+        if env.storage().persistent().has(&emitted_key) {
+            return;
+        }
+        env.storage().persistent().set(&emitted_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&emitted_key, MAX_TTL_LEDGERS, MAX_TTL_LEDGERS);
+
+        // `dispute()` sets `dispute_resolution_deadline = opened_ledger + DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS`.
+        let opened_at = payment
+            .dispute_resolution_deadline
+            .saturating_sub(DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS);
+        env.events().publish(
+            ("ESCROW", "DisputeResolutionDeadlinePassed"),
+            DisputeResolutionDeadlinePassedEvent {
+                payment_id,
+                opened_at,
+                deadline_at: payment.dispute_resolution_deadline,
             },
         );
     }
