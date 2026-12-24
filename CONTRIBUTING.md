@@ -64,6 +64,13 @@ Use lowercase words separated by hyphens, and include the issue number when
 there is one, for example `fix/issue-1847-contributing-guide` or
 `feat/merchant-metadata`. Keep one logical change per branch.
 
+## Branch protection
+
+`main` is protected. Direct pushes and force pushes are not allowed, and merges
+require approval plus passing CI checks. History stays linear, so use squash or
+rebase merges. The full policy, required checks, and open items are in
+[docs/branch-protection.md](docs/branch-protection.md).
+
 ## Pull requests
 
 - Open PRs against `main`.
@@ -89,6 +96,12 @@ there is one, for example `fix/issue-1847-contributing-guide` or
   deployable at all times.
 - Security-sensitive changes (auth, RBAC, fund movement, upgrades, admin
   controls) need an explicit security note in the PR description.
+
+## Deployments
+
+Mainnet deploys are gated by the `mainnet` environment and release tags. See
+[docs/deployment.md](docs/deployment.md) before touching release or deploy
+workflows.
 
 ## Tests
 
