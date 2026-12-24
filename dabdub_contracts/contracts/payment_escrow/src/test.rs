@@ -264,7 +264,7 @@ fn test_deposit_happy_path() {
     assert_eq!(payment.released_amount, 0);
     assert_eq!(payment.customer, customer);
     assert_eq!(payment.merchant, merchant);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.expiry, 110);
     assert_eq!(payment.dispute_window_end, 110);
     assert_eq!(payment.dispute_reason, None);
@@ -288,6 +288,19 @@ fn test_deposit_duplicate_payment_id() {
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::DuplicatePaymentId);
+}
+
+#[test]
+fn test_deposit_already_deposited() {
+    let (env, client, _contract_id, _admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 1);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+    let err = client
+        .try_deposit(&customer, &payment_id, &merchant, &250_000_000i128, &DEFAULT_PAYMENT_TTL, &AssetType::Usdc)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::AlreadyDeposited);
 }
 
 #[test]
@@ -353,7 +366,7 @@ fn test_payment_survives_contract_upgrade() {
     assert_eq!(payment.released_amount, 0);
     assert_eq!(payment.customer, customer);
     assert_eq!(payment.merchant, merchant);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(client.get_balance(&payment_id), 250_000_000);
 }
 
@@ -396,7 +409,7 @@ fn test_partial_release_multiple_steps() {
     client.release_partial(&admin, &payment_id, &100_000_000i128);
 
     let payment = client.get_payment(&payment_id);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.released_amount, 100_000_000);
     assert_eq!(client.get_balance(&payment_id), 150_000_000);
 
@@ -429,7 +442,7 @@ fn test_partial_release_xlm_payment() {
 
     let payment = client.get_payment(&payment_id);
     assert_eq!(payment.asset_type, AssetType::Xlm);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.released_amount, 120_000_000);
     assert_eq!(client.get_balance(&payment_id), 180_000_000);
 
@@ -748,7 +761,7 @@ fn test_deposit_allowed_when_registry_approved() {
     );
 
     let payment = escrow.get_payment(&payment_id);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.amount, 100_000_000);
 }
 
@@ -987,7 +1000,7 @@ fn test_dispute_after_partial_release_resolves_to_customer() {
     client.release_partial(&admin, &payment_id, &100_000_000i128);
 
     let payment = client.get_payment(&payment_id);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.released_amount, 100_000_000);
     assert_eq!(client.get_balance(&payment_id), 150_000_000);
 
@@ -1020,7 +1033,7 @@ fn test_dispute_after_partial_release_resolves_to_merchant() {
     client.release_partial(&admin, &payment_id, &100_000_000i128);
 
     let payment = client.get_payment(&payment_id);
-    assert_eq!(payment.status, PaymentStatus::Pending);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
     assert_eq!(payment.released_amount, 100_000_000);
     assert_eq!(client.get_balance(&payment_id), 150_000_000);
 
@@ -1163,7 +1176,7 @@ fn test_max_ttl_payment_accessible_before_and_at_expiry() {
         env.ledger().set_sequence_number(ledger);
         let payment = client.get_payment(&id);
         assert_eq!(payment.expiry, start + ttl);
-        assert_eq!(payment.status, PaymentStatus::Pending);
+        assert_eq!(payment.status, PaymentStatus::Deposited);
         assert_eq!(client.get_balance(&id), 100);
     }
 }
@@ -1188,7 +1201,7 @@ fn test_max_ttl_rejects_early_refund_and_allows_refund_after_expiry() {
     });
     env.ledger().set_sequence_number(expiry);
     assert!(client.try_refund(&id).is_err());
-    assert_eq!(client.get_payment(&id).status, PaymentStatus::Pending);
+    assert_eq!(client.get_payment(&id).status, PaymentStatus::Deposited);
     env.ledger().set_sequence_number(expiry + 1);
     client.refund(&id);
     assert_eq!(client.get_payment(&id).status, PaymentStatus::Expired);
@@ -1350,6 +1363,42 @@ fn test_emergency_drain_drains_both_usdc_and_xlm() {
     assert_eq!(xlm_client.balance(&contract_id), 0);
     assert_eq!(usdc_client.balance(&emergency_treasury), 200_000_000);
     assert_eq!(xlm_client.balance(&emergency_treasury), 300_000_000);
+}
+
+// ── Failing USDC token contract (#1752) ──────────────────────────────────────
+
+/// Minimal token contract whose `transfer` always fails, used to prove that a
+/// token-level transfer error leaves escrow state untouched.
+#[soroban_sdk::contract]
+pub struct FailingToken;
+
+#[soroban_sdk::contractimpl]
+impl FailingToken {
+    pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {
+        panic!("token transfer failed");
+    }
+}
+
+#[test]
+fn test_release_fails_when_usdc_transfer_errors() {
+    let (env, client, contract_id, admin, customer, merchant, _usdc, ..) = setup_env();
+    let payment_id = make_id(&env, 210);
+
+    deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
+
+    // Point the escrow's USDC slot at a token contract that always fails.
+    let failing_token = env.register(FailingToken, ());
+    client.set_usdc_token(&admin, &failing_token);
+
+    let result = client.try_release(&admin, &payment_id);
+    assert!(result.is_err());
+
+    // Escrow state must be unchanged: still deposited, nothing released.
+    let payment = client.get_payment(&payment_id);
+    assert_eq!(payment.status, PaymentStatus::Deposited);
+    assert_eq!(payment.released_amount, 0);
+    assert_eq!(client.get_balance(&payment_id), 250_000_000);
+    assert_eq!(token::Client::new(&env, &_usdc).balance(&contract_id), 250_000_000);
 }
 
 #[test]
