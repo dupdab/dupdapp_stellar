@@ -295,6 +295,12 @@ impl ReconciliationContract {
     /// long as its batch is retained, rather than only until the next
     /// reconciliation cycle.
     ///
+    /// Cost scales with the proof length, not the number of payments in the
+    /// batch. Payments are never iterated on-chain: a batch of N payments
+    /// needs a proof of about log2(N) nodes, capped at `MAX_PROOF_DEPTH`. A
+    /// 200-payment batch therefore needs about 8 hashes, so no pagination is
+    /// needed to stay within the instruction limit.
+    ///
     /// # Panics
     ///
     /// If no batch is stored under `batch_id`. A missing batch is not the same

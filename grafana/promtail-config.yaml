@@ -15,7 +15,7 @@ scrape_configs:
           - localhost
         labels:
           job: backend-logs
-          __path__: /var/log/backend/*log
+          __path__: ${PROMTAIL_LOG_PATH}
 
     pipeline_stages:
       - json:
