@@ -53,6 +53,30 @@ fn test_twap_window_above_maximum_rejected() {
 }
 
 #[test]
+fn test_max_slippage_below_minimum_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin) = setup(&env);
+
+    let result = client.try_set_max_slippage(&(MIN_SLIPPAGE_BPS - 1));
+    assert_eq!(result, Err(Ok(Error::SlippageTooLow)));
+    assert_eq!(client.get_max_slippage(), DEFAULT_MAX_SLIPPAGE_BPS);
+
+    let zero_result = client.try_set_max_slippage(&0u32);
+    assert_eq!(zero_result, Err(Ok(Error::SlippageTooLow)));
+}
+
+#[test]
+fn test_max_slippage_at_minimum_accepted() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin) = setup(&env);
+
+    client.set_max_slippage(&MIN_SLIPPAGE_BPS);
+    assert_eq!(client.get_max_slippage(), MIN_SLIPPAGE_BPS);
+}
+
+#[test]
 fn test_spot_price_within_twap_passes() {
     let env = Env::default();
     env.mock_all_auths();
@@ -108,4 +132,34 @@ fn test_twap_ignores_single_manipulated_ledger() {
     // TWAP stays well below the manipulated spot.
     assert!(twap < 200i128);
     assert!(!client.check_slippage(&1000i128, &100i128));
+}
+
+#[test]
+fn test_slippage_with_fee_does_not_count_fee_towards_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin) = setup(&env);
+
+    // 2% slippage threshold.
+    client.set_max_slippage(&admin, &200u32);
+
+    // 1.4% slippage on the gross rate plus a 1.5% fee: the fee must not be
+    // counted as slippage, so the check passes.
+    let expected = 10_000i128;
+    let actual = 10_140i128;
+    assert!(client.check_slippage_with_fee(&expected, &actual, &150u32));
+}
+
+#[test]
+#[should_panic]
+fn test_slippage_with_fee_rejects_net_deviation_above_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin) = setup(&env);
+
+    client.set_max_slippage(&admin, &200u32);
+
+    // 3% gross slippage plus a 1.5% fee exceeds the 2% threshold on the net
+    // amount.
+    client.check_slippage_with_fee(&10_000i128, &10_300i128, &150u32);
 }

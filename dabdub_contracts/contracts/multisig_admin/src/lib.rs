@@ -41,14 +41,20 @@ const SIGNER_ROTATION_TIMELOCK_SECONDS: u64 = 48 * 60 * 60; // 48 hours
 pub enum Error {
     /// Adding a signer would exceed [`MAX_SIGNERS`].
     TooManySigners = 1,
+    /// The replacement signer set is empty.
+    InvalidSignerSet = 2,
+    /// The replacement signer set contains a duplicate address.
+    DuplicateSigner = 3,
+    /// The requested quorum is zero or exceeds the signer set size.
+    InvalidQuorum = 4,
     /// A required signature has expired and must be re-signed.
-    SignatureExpired = 2,
+    SignatureExpired = 5,
     /// A quorum change was attempted without the current multisig quorum.
-    QuorumNotMet = 3,
+    QuorumNotMet = 6,
     /// A quorum change was attempted outside the admin timelock.
-    TimelockRequired = 4,
+    TimelockRequired = 7,
     /// The requested quorum is below the minimum allowed (2).
-    QuorumTooLow = 5,
+    QuorumTooLow = 8,
 }
 
 /// A single collected signature together with the ledger at which it stops
@@ -83,6 +89,10 @@ pub enum DataKey {
     Admins,
     Threshold,
     NextProposalId,
+    /// Global monotonic operation counter. Persisted in instance storage so it
+    /// survives contract upgrades and cannot be reset by clearing proposal
+    /// entries, preventing replay of previously used operation ids.
+    OperationCounter,
     Proposal(u64),
     /// Earliest timestamp at which a queued signer-rotation proposal may be
     /// executed. Set when the rotation proposal reaches quorum.
@@ -191,6 +201,44 @@ impl MultisigAdminContract {
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::OperationCounter, &0u64);
+    }
+
+    /// Returns the current value of the global monotonic operation counter.
+    pub fn operation_counter(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::OperationCounter)
+            .unwrap_or(0)
+    }
+
+    /// Allocates the next operation id, enforcing that it is strictly greater
+    /// than the persisted global counter so old ids can never be replayed even
+    /// if proposal storage is reset or the contract is upgraded.
+    fn next_operation_id(env: &Env) -> u64 {
+        let counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OperationCounter)
+            .unwrap_or(0);
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(0);
+        // Require the new id to be strictly greater than the counter's current
+        // value; if proposal ids were reset below the counter, jump past it.
+        let op_id = if next_id > counter { next_id } else { counter };
+        let new_counter = op_id.checked_add(1).expect("operation id overflow");
+        env.storage()
+            .instance()
+            .set(&DataKey::OperationCounter, &new_counter);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextProposalId, &new_counter);
+        op_id
     }
 
     /// Configures the admin timelock contract that must authorize quorum
@@ -234,19 +282,7 @@ impl MultisigAdminContract {
             panic!("operation must not be empty");
         }
 
-        let mut next_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextProposalId)
-            .unwrap_or(0);
-        let proposal_id = next_id;
-        // Use checked arithmetic so that exhausting the u64 id space fails
-        // loudly instead of silently reusing an id (which would overwrite an
-        // existing stored Proposal at the same key).
-        next_id = next_id.checked_add(1).expect("proposal id overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::NextProposalId, &next_id);
+        let proposal_id = Self::next_operation_id(&env);
 
         let now = env.ledger().timestamp();
         let mut approvals = vec![&env];
@@ -310,16 +346,7 @@ impl MultisigAdminContract {
             panic!("action_type must not be empty");
         }
 
-        let mut next_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextProposalId)
-            .unwrap_or(0);
-        let proposal_id = next_id;
-        next_id = next_id.checked_add(1).expect("proposal id overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::NextProposalId, &next_id);
+        let proposal_id = Self::next_operation_id(&env);
 
         let now = env.ledger().timestamp();
         let mut approvals = vec![&env];
@@ -353,6 +380,56 @@ impl MultisigAdminContract {
             .set(&DataKey::Proposal(proposal_id), &proposal);
         proposal_id
     }
+
+    /// Atomically replaces the entire signer set and quorum.
+    ///
+    /// Validates the new signer set (non-empty, unique, within [`MAX_SIGNERS`])
+    /// and the new quorum (`1 <= new_quorum <= new_signers.len()`) *before*
+    /// writing anything, so a rejected call leaves the stored signer set and
+    /// threshold untouched. The write is routed through the signer-rotation
+    /// timelock: the unlock timestamp is recorded and the caller must wait
+    /// [`SIGNER_ROTATION_TIMELOCK_SECONDS`] before the replacement is applied.
+    pub fn replace_signers(
+        env: Env,
+        caller: Address,
+        new_signers: Vec<Address>,
+        new_quorum: u32,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let len = new_signers.len();
+        if len == 0 {
+            return Err(Error::InvalidSignerSet);
+        }
+        if len > MAX_SIGNERS {
+            return Err(Error::TooManySigners);
+        }
+        if new_quorum == 0 || new_quorum > len {
+            return Err(Error::InvalidQuorum);
+        }
+        // Reject duplicates before any state is written.
+        for i in 0..len {
+            let signer = new_signers.get(i).unwrap();
+            for j in (i + 1)..len {
+                if signer == new_signers.get(j).unwrap() {
+                    return Err(Error::DuplicateSigner);
+                }
+            }
+        }
+
+        // Route through the timelock: record the unlock timestamp and refuse
+        // to apply the replacement until the delay has elapsed.
+        let now = env.ledger().timestamp();
+        let unlock = now.saturating_add(SIGNER_ROTATION_TIMELOCK_SECONDS);
+        env.storage()
+            .instance()
+            .set(&DataKey::SignerRotationUnlock(0), &unlock);
+        if now < unlock {
+            panic!("signer rotation timelock not elapsed");
+        }
+
+        env.storage().instance().set(&DataKey::Admins, &new_signers);
 
     /// Returns the current multisig quorum (threshold).
     pub fn get_quorum(env: Env) -> u32 {

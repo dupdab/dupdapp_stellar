@@ -12,7 +12,8 @@ const MAX_TWAP_WINDOW: u32 = 1_000; // ledgers
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    TwapWindowTooShort = 1,
+    SlippageTooLow = 1,
+    TwapWindowTooShort = 2,
 }
 
 #[contracttype]
@@ -108,6 +109,43 @@ impl SlippageProtectionContract {
         Self::assert_within_tolerance(&env, expected, actual, max_bps);
     }
 
+    /// Slippage check that accounts for a platform fee taken from the
+    /// converted output. `actual` is the gross (pre-fee) rate; the fee is
+    /// deducted to obtain the net rate, and slippage is measured on that net
+    /// amount. A fee therefore never counts towards the slippage budget.
+    pub fn check_slippage_with_fee(
+        env: Env,
+        expected: i128,
+        actual: i128,
+        fee_bps: u32,
+    ) {
+        if fee_bps > 10_000 {
+            panic!("fee_bps must be <= 10000");
+        }
+        let max_bps = Self::global_max_slippage(&env);
+        let net_actual = Self::net_after_fee(actual, fee_bps);
+        Self::assert_within_tolerance(&env, expected, net_actual, max_bps);
+    }
+
+    /// Same as `check_slippage_with_fee`, but uses the per-pair override for
+    /// (asset_a, asset_b) when one has been set, falling back to the global
+    /// `MaxSlippageBps` otherwise.
+    pub fn check_slippage_for_pair_with_fee(
+        env: Env,
+        asset_a: soroban_sdk::Address,
+        asset_b: soroban_sdk::Address,
+        expected: i128,
+        actual: i128,
+        fee_bps: u32,
+    ) {
+        if fee_bps > 10_000 {
+            panic!("fee_bps must be <= 10000");
+        }
+        let max_bps = Self::pair_max_slippage(&env, &asset_a, &asset_b);
+        let net_actual = Self::net_after_fee(actual, fee_bps);
+        Self::assert_within_tolerance(&env, expected, net_actual, max_bps);
+    }
+
     /// Same as `check_slippage`, but uses the per-pair override for
     /// (asset_a, asset_b) when one has been set, falling back to the
     /// global `MaxSlippageBps` otherwise.
@@ -181,9 +219,16 @@ impl SlippageProtectionContract {
     }
 
     /// Admin: update the maximum allowed slippage in basis points.
-    pub fn set_max_slippage(env: Env, caller: soroban_sdk::Address, bps: u32) {
+    pub fn set_max_slippage(
+        env: Env,
+        caller: soroban_sdk::Address,
+        bps: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
@@ -199,8 +244,8 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
-
         Self::emit_config_updated(&env, old_config, &caller);
+        Ok(())
     }
 
     /// Admin: set a per-pair override for the maximum allowed slippage in
@@ -212,9 +257,12 @@ impl SlippageProtectionContract {
         asset_a: soroban_sdk::Address,
         asset_b: soroban_sdk::Address,
         bps: u32,
-    ) {
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        if bps < MIN_SLIPPAGE_BPS {
+            return Err(Error::SlippageTooLow);
+        }
         if bps > 10_000 {
             panic!("bps must be <= 10000");
         }
@@ -234,6 +282,7 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+        Ok(())
     }
 
     /// Admin: set the TWAP window (in ledgers) used for slippage reference
@@ -405,6 +454,19 @@ impl SlippageProtectionContract {
                 asset_b.clone(),
             ))
             .unwrap_or_else(|| Self::global_max_slippage(env))
+    }
+
+    /// Deducts `fee_bps` basis points from `amount`, returning the net amount.
+    fn net_after_fee(amount: i128, fee_bps: u32) -> i128 {
+        if amount <= 0 {
+            panic!("actual must be > 0");
+        }
+        let fee = amount
+            .checked_mul(fee_bps as i128)
+            .expect("overflow")
+            .checked_div(10_000)
+            .expect("div by zero");
+        amount.checked_sub(fee).expect("overflow")
     }
 
     fn assert_within_tolerance(env: &Env, expected: i128, actual: i128, max_bps: u32) {
