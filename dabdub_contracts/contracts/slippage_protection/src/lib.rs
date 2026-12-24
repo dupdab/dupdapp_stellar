@@ -66,6 +66,21 @@ struct TwapWindowUpdatedEvent {
 }
 
 #[contracttype]
+#[derive(Clone)]
+pub struct SlippageConfig {
+    pub max_slippage_bps: u32,
+    pub twap_window: u32,
+}
+
+#[contracttype]
+struct SlippageConfigUpdatedEvent {
+    old_config: SlippageConfig,
+    new_config: SlippageConfig,
+    updated_by: Address,
+    updated_at: u32,
+}
+
+#[contracttype]
 struct ConfigQueriedEvent {
     caller: Address,
     config_key: Symbol,
@@ -174,6 +189,7 @@ impl SlippageProtectionContract {
         }
 
         let old_bps = Self::global_max_slippage(&env);
+        let old_config = Self::config(&env);
         env.storage().instance().set(&DataKey::MaxSlippageBps, &bps);
 
         env.events().publish(
@@ -183,6 +199,8 @@ impl SlippageProtectionContract {
                 new_bps: bps,
             },
         );
+
+        Self::emit_config_updated(&env, old_config, &caller);
     }
 
     /// Admin: set a per-pair override for the maximum allowed slippage in
@@ -237,6 +255,7 @@ impl SlippageProtectionContract {
         }
 
         let old_window = Self::twap_window(&env);
+        let old_config = Self::config(&env);
         env.storage().instance().set(&DataKey::TwapWindow, &window);
 
         env.events().publish(
@@ -246,6 +265,7 @@ impl SlippageProtectionContract {
                 new_window: window,
             },
         );
+        Self::emit_config_updated(&env, old_config, &caller);
         Ok(())
     }
 
@@ -312,6 +332,25 @@ impl SlippageProtectionContract {
             .instance()
             .get(&DataKey::TwapWindow)
             .unwrap_or(DEFAULT_TWAP_WINDOW)
+    }
+
+    fn config(env: &Env) -> SlippageConfig {
+        SlippageConfig {
+            max_slippage_bps: Self::global_max_slippage(env),
+            twap_window: Self::twap_window(env),
+        }
+    }
+
+    fn emit_config_updated(env: &Env, old_config: SlippageConfig, updated_by: &Address) {
+        env.events().publish(
+            ("SLIPPAGE_PROTECTION", "slippage_config_updated"),
+            SlippageConfigUpdatedEvent {
+                old_config,
+                new_config: Self::config(env),
+                updated_by: updated_by.clone(),
+                updated_at: env.ledger().sequence(),
+            },
+        );
     }
 
     /// Computes the time-weighted average price over the configured window.

@@ -163,6 +163,13 @@ on:
         with:
           tool: cargo-machete
 
+      # clippy-sarif converts `cargo clippy --message-format=json` output into
+      # SARIF; sarif-fmt pretty-prints it to the job log (issue #1802).
+      - name: Install clippy-sarif
+        uses: taiki-e/install-action@v2
+        with:
+          tool: clippy-sarif,sarif-fmt
+
       - name: Install Rust wasm target
         run: rustup target add wasm32v1-none
 
@@ -170,9 +177,28 @@ on:
       # the repository root, so every cargo invocation has to run from there.
       # `--locked` makes builds fail if Cargo.lock is missing or out of date,
       # guaranteeing reproducible dependency resolution across machines.
-      - name: cargo clippy
+      # Clippy runs with `--message-format=json` so its diagnostics can be
+      # converted to SARIF and uploaded to GitHub code scanning (issue #1802).
+      # The JSON stream is piped through clippy-sarif into clippy.sarif, and
+      # sarif-fmt prints the findings to the job log. `pipefail` ensures a
+      # clippy failure (non-zero exit) still fails the step.
+      - name: cargo clippy (SARIF)
         working-directory: dabdub_contracts
-        run: cargo clippy --locked -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --locked --message-format=json -- -D warnings \
+            | clippy-sarif | tee clippy.sarif | sarif-fmt
+
+      # Uploads the SARIF report produced above so clippy warnings appear as
+      # inline annotations on the PR diff. `if: always()` keeps the upload
+      # running even when clippy itself failed (which is exactly when the
+      # annotations matter most).
+      - name: Upload clippy SARIF to GitHub
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: dabdub_contracts/clippy.sarif
+          category: clippy
 
       # Fails CI when any Cargo.toml in the contracts workspace declares a
       # dependency that is not used by the crate source (issue #1569).
@@ -191,12 +217,14 @@ on:
         working-directory: dabdub_contracts
         run: cargo test --locked --features proptest -- --nocapture
 
-      # Scans Cargo.lock against the RustSec advisory database. cargo-audit
-      # exits non-zero on any vulnerability by default, which fails CI on HIGH
-      # and CRITICAL advisories (and lower severities too).
+      # Scans Cargo.lock against the RustSec advisory database (issue #1800).
+      # `--deny high` fails the build on HIGH and CRITICAL advisories while
+      # leaving lower severities as warnings. Known non-applicable advisories
+      # are ignored in dabdub_contracts/.cargo/audit.toml, each with a
+      # justification comment.
       - name: cargo audit
         working-directory: dabdub_contracts
-        run: cargo audit
+        run: cargo audit --deny high
 
       # Measures line coverage for every contract in the workspace with
       # cargo-tarpaulin. `--fail-under 70` makes the step exit non-zero when

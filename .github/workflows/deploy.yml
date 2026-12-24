@@ -12,6 +12,9 @@ name: Deploy
 #
 # Partial-failure states and what to do:
 #   * build-wasm fails            -> nothing deployed; fix and re-run. No rollback.
+#   * verify-wasm-reproducibility fails -> the two parallel WASM builds produced
+#       different SHA-256 hashes; nothing is deployed. Fix the toolchain/flags
+#       (see docs/reproducible-builds.md) and re-run. No rollback.
 #   * deploy-testnet fails midway -> some contracts deployed, others not.
 #       The manifest step is skipped, so the last good manifest is untouched.
 #       Run the "Rollback" workflow (workflow_dispatch) against the previous
@@ -49,13 +52,129 @@ on:
 env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
+  # Reproducible WASM builds (issue #1801). The toolchain is pinned to the
+  # same version as rust-toolchain.toml / ci.yml, and the build is forced to
+  # be deterministic: no incremental artifacts, no debug info, one codegen
+  # unit, and absolute paths remapped so no machine-specific metadata leaks
+  # into the binary. See docs/reproducible-builds.md.
+  RUST_TOOLCHAIN: "1.82.0"
+  WASM_TARGET: wasm32v1-none
+  CARGO_TERM_COLOR: never
+  SOURCE_DATE_EPOCH: "0"
 
 # Runners are pinned to ubuntu-24.04 rather than ubuntu-latest: GitHub silently
 # moves "latest" to newer images, which can change preinstalled tools and
 # library versions and break the build without any repo change. Review the pin
 # annually, or when a newer Ubuntu LTS is preferred, by bumping every runs-on.
 jobs:
+  # -----------------------------------------------------------------------
+  # Reproducible WASM build verification (issue #1801).
+  # The same source is built twice in two independent, parallel jobs. Each
+  # job uploads the SHA-256 hashes of every produced WASM; the
+  # `verify-wasm-reproducibility` job compares them and fails the pipeline on
+  # any mismatch.
+  # -----------------------------------------------------------------------
+  build-wasm-a:
+    name: Build WASM (reproducibility run A)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dabdub_contracts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Build WASM (deterministic flags)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$WASM_TARGET" \
+            --config 'profile.release.codegen-units=1' \
+            --config 'profile.release.debug=0' \
+            --config 'profile.release.incremental=false'
+          sha256sum target/"$WASM_TARGET"/release/*.wasm | sort -k2 \
+            > wasm-hashes-a.txt
+          cat wasm-hashes-a.txt
+
+      - name: Upload WASM hashes (run A)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-hashes-a
+          path: dabdub_contracts/wasm-hashes-a.txt
+          retention-days: 7
+
+  build-wasm-b:
+    name: Build WASM (reproducibility run B)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dabdub_contracts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Build WASM (deterministic flags)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$WASM_TARGET" \
+            --config 'profile.release.codegen-units=1' \
+            --config 'profile.release.debug=0' \
+            --config 'profile.release.incremental=false'
+          sha256sum target/"$WASM_TARGET"/release/*.wasm | sort -k2 \
+            > wasm-hashes-b.txt
+          cat wasm-hashes-b.txt
+
+      - name: Upload WASM hashes (run B)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-hashes-b
+          path: dabdub_contracts/wasm-hashes-b.txt
+          retention-days: 7
+
+  verify-wasm-reproducibility:
+    name: Verify WASM reproducibility
+    needs: [build-wasm-a, build-wasm-b]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download WASM hashes (run A)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-hashes-a
+          path: hashes-a
+
+      - name: Download WASM hashes (run B)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-hashes-b
+          path: hashes-b
+
+      - name: Compare SHA-256 hashes
+        run: |
+          set -euo pipefail
+          if [ ! -s hashes-a/wasm-hashes-a.txt ] || [ ! -s hashes-b/wasm-hashes-b.txt ]; then
+            echo "::error::One or both WASM hash lists are empty; nothing was built."
+            exit 1
+          fi
+          if ! diff -u hashes-a/wasm-hashes-a.txt hashes-b/wasm-hashes-b.txt; then
+            echo "::error::WASM builds are not reproducible: SHA-256 hashes differ between the two parallel builds."
+            exit 1
+          fi
+          echo "WASM builds are reproducible: all SHA-256 hashes match."
+          cat hashes-a/wasm-hashes-a.txt
+
   deploy:
+    needs: [verify-wasm-reproducibility]
+    # A manual rollback run must not be blocked by the reproducibility gate.
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.rollback_manifest == ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
