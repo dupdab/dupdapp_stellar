@@ -370,6 +370,19 @@ jobs:
             exit 1
           fi
 
+      # Post-deployment verification: every contract ID written to
+      # deployments/*.json must exist on-chain. Fails the workflow when a
+      # written ID does not pass verify-deployment.sh.
+      # ------------------------------------------------------------------
+      - name: Verify deployed contract IDs
+        run: |
+          set -euo pipefail
+          stellar network add testnet \
+            --rpc-url https://soroban-testnet.stellar.org \
+            --network-passphrase "Test SDF Network ; September 2015"
+          DEPLOYMENTS_DIR="$GITHUB_WORKSPACE/deployments" STELLAR_NETWORK=testnet \
+            bash scripts/verify-deployment.sh
+
       # ------------------------------------------------------------------
       # Record the deployed WASM hashes in a deploy manifest. This is the
       # known-good set used by the rollback procedure documented at the top
@@ -492,7 +505,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
 
       - name: Install Stellar CLI
         run: |
@@ -511,7 +526,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
 
       - name: Download deployed contract IDs
         uses: actions/download-artifact@v4

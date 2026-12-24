@@ -28,7 +28,9 @@ jobs:
           node-version: '20'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
