@@ -7,6 +7,12 @@ import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom
  */
 export const SOROBAN_INDEXER_LAG_THRESHOLD = 1000;
 
+/**
+ * Default number of ledgers the indexer may fall behind the chain head before
+ * the `soroban_indexer_ledger_gap` alert fires (issue #1818).
+ */
+export const SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD = 500;
+
 interface RpcEvent {
   pagingToken: string;
   type: string;
@@ -55,6 +61,22 @@ const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
 const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
 const FEE_CONFIG_EVENT_TOPIC = 'config_updated';
+// `upgrade_applied` is emitted by payment_escrow when a scheduled WASM upgrade is applied.
+const UPGRADE_EVENT_NAMES = new Set(['ContractUpgraded', 'upgrade_applied']);
+interface RbacAuditEntry {
+  event: 'RoleAssigned' | 'RoleRevoked';
+  account: string;
+  role: string;
+  actor: string;
+  timestamp: number;
+}
+
+interface DeploymentEvent {
+  contract_name: string;
+  wasm_hash: string;
+  deployer: string;
+  timestamp: string;
+}
 
 @Injectable()
 export class SorobanEventsService {
@@ -75,6 +97,9 @@ export class SorobanEventsService {
 
   // Observability: contract deployment counters (issue #1591).
   private deploymentCount = 0;
+
+  // Observability: contract upgrade counter (issue #1850). Drives the Grafana upgrade alert.
+  private upgradeCount = 0;
 
   private readonly registry = new Registry();
 
@@ -105,6 +130,14 @@ export class SorobanEventsService {
     registers: [this.registry],
   });
 
+  private readonly sorobanIndexerLedgerGap = new Gauge({
+    name: 'soroban_indexer_ledger_gap',
+    help: 'Ledger gap between the last indexed ledger and the current ledger height',
+    registers: [this.registry],
+  });
+
+  private ledgerGapThreshold = SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD;
+
   constructor(
     config: ConfigService,
     @InjectRepository(SorobanIndexedEvent)
@@ -131,6 +164,15 @@ export class SorobanEventsService {
     this.initialLedger = initialLedger;
     this.network = config.get<string>('STELLAR_NETWORK') ?? 'testnet';
     this.adminAlertWebhookUrl = config.get<string>('ADMIN_ALERT_WEBHOOK_URL');
+
+    const ledgerGapThreshold = Number(
+      config.get<string>('SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD') ??
+        SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD,
+    );
+    if (!Number.isSafeInteger(ledgerGapThreshold) || ledgerGapThreshold < 1) {
+      throw new Error('SOROBAN_INDEXER_LEDGER_GAP_THRESHOLD must be a positive integer');
+    }
+    this.ledgerGapThreshold = ledgerGapThreshold;
   }
 
   /**
@@ -156,10 +198,17 @@ export class SorobanEventsService {
   recordIndexerProgress(indexedLedger: number, currentLedger: number): void {
     const lag = Math.max(0, currentLedger - indexedLedger);
     this.sorobanIndexerLagLedgers.set(lag);
+    this.sorobanIndexerLedgerGap.set(lag);
 
     if (indexedLedger < currentLedger - SOROBAN_INDEXER_LAG_THRESHOLD) {
       this.logger.warn(
         `Soroban event indexer is behind: indexed_ledger=${indexedLedger} current_ledger=${currentLedger} lag=${lag} (threshold=${SOROBAN_INDEXER_LAG_THRESHOLD})`,
+      );
+    }
+
+    if (lag > this.ledgerGapThreshold) {
+      this.logger.warn(
+        `Soroban indexer ledger gap exceeded: last_indexed_ledger=${indexedLedger} current_ledger=${currentLedger} gap=${lag} (threshold=${this.ledgerGapThreshold})`,
       );
     }
   }
@@ -185,6 +234,9 @@ export class SorobanEventsService {
       '# HELP contract_deployments_total Total number of captured contract deployment events.',
       '# TYPE contract_deployments_total counter',
       `contract_deployments_total ${this.deploymentCount}`,
+      '# HELP contract_upgrades_total Total number of captured contract upgrade events.',
+      '# TYPE contract_upgrades_total counter',
+      `contract_upgrades_total ${this.upgradeCount}`,
     );
     return lines.join('\n');
   }
@@ -222,6 +274,41 @@ export class SorobanEventsService {
     if (this.network === 'mainnet' || this.network === 'public') {
       await this.alertAdmin(deployment, event);
     }
+  }
+
+  /**
+   * Captures a contract upgrade event on any network (issue #1850).
+   * Every upgrade is treated as critical: it can change the code controlling escrowed funds.
+   */
+  private async recordUpgrade(event: RpcEvent): Promise<void> {
+    if (!this.isUpgradeEvent(event)) return;
+
+    this.upgradeCount += 1;
+    const message =
+      `Contract upgrade applied on ${this.network}: contract ${event.contractId} ` +
+      `[tx ${event.txHash}, ledger ${event.ledger}]`;
+    this.logger.warn(`ADMIN ALERT: ${message}`);
+
+    await this.postAdminWebhook(
+      {
+        severity: 'critical',
+        event: 'contract_upgraded',
+        network: this.network,
+        contract_id: event.contractId,
+        ledger: event.ledger,
+        tx_hash: event.txHash,
+        message,
+      },
+      'Admin upgrade alert',
+    );
+  }
+
+  private isUpgradeEvent(event: RpcEvent): boolean {
+    const topics = Array.isArray(event.topic) ? event.topic : [];
+    return topics.some((topic) => {
+      const name = this.decodeSymbol(topic);
+      return name !== null && UPGRADE_EVENT_NAMES.has(name);
+    });
   }
 
   private parseDeployment(event: RpcEvent): DeploymentEvent | null {
@@ -265,31 +352,38 @@ export class SorobanEventsService {
       `[tx ${event.txHash}, ledger ${event.ledger}]`;
     this.logger.warn(`ADMIN ALERT: ${message}`);
 
+    await this.postAdminWebhook(
+      {
+        severity: 'critical',
+        event: 'contract_deployed',
+        network: this.network,
+        contract_name: deployment.contract_name,
+        wasm_hash: deployment.wasm_hash,
+        deployer: deployment.deployer,
+        timestamp: deployment.timestamp,
+        contract_id: event.contractId,
+        ledger: event.ledger,
+        tx_hash: event.txHash,
+        message,
+      },
+      'Admin deployment alert',
+    );
+  }
+
+  private async postAdminWebhook(body: Record<string, unknown>, label: string): Promise<void> {
     if (!this.adminAlertWebhookUrl) return;
     try {
       const response = await fetch(this.adminAlertWebhookUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          severity: 'critical',
-          event: 'contract_deployed',
-          network: this.network,
-          contract_name: deployment.contract_name,
-          wasm_hash: deployment.wasm_hash,
-          deployer: deployment.deployer,
-          timestamp: deployment.timestamp,
-          contract_id: event.contractId,
-          ledger: event.ledger,
-          tx_hash: event.txHash,
-          message,
-        }),
+        body: JSON.stringify(body),
       });
       if (!response.ok) {
-        this.logger.error(`Admin deployment alert failed: HTTP ${response.status}`);
+        this.logger.error(`${label} failed: HTTP ${response.status}`);
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Admin deployment alert failed: ${detail}`);
+      this.logger.error(`${label} failed: ${detail}`);
     }
   }
 
@@ -331,7 +425,9 @@ export class SorobanEventsService {
         state.latestLedger = result.latestLedger;
         state.cursorStartLedger = null;
         state.pagingCursor = null;
+        state.indexedLedger = result.latestLedger;
         await this.states.save(state);
+        this.recordIndexerProgress(state.indexedLedger, result.latestLedger);
         return;
       }
 
@@ -355,6 +451,7 @@ export class SorobanEventsService {
         this.indexRbacAuditEvent(event);
         this.indexFeeConfigAuditEvent(event);
         await this.recordDeployment(event);
+        await this.recordUpgrade(event);
       }
 
       const nextCursor = result.events[result.events.length - 1].pagingToken;

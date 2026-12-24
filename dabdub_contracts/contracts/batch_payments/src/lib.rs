@@ -3,7 +3,8 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, vec, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
+    contract, contracterror, contractimpl, contracttype, vec, xdr::ToXdr, Address, Bytes, BytesN,
+    Env, String, Vec,
 };
 
 const MAX_BATCH_SIZE: u32 = 20;
@@ -15,6 +16,30 @@ enum DataKey {
     MinAmount,
     MaxAmount,
     Counter,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// The batch contains one or more invalid items; see `BatchItemError`s.
+    BatchValidationFailed = 1,
+    /// Item amount is outside the configured min/max limits.
+    AmountOutOfLimits = 2,
+    /// Item memo is empty.
+    EmptyMemo = 3,
+}
+
+/// A validation failure for a single item in a batch.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct BatchItemError {
+    /// Position of the failed item in the submitted batch.
+    pub index: u32,
+    /// The payment ID that item would have been assigned.
+    pub payment_id: BytesN<32>,
+    /// Why the item failed validation.
+    pub error: Error,
 }
 
 /// A single payment input in the batch.
@@ -105,7 +130,10 @@ impl BatchPaymentContract {
     /// Create up to 20 payments atomically in a single contract invocation.
     ///
     /// Validates every input before any state is written — if any item is
-    /// invalid the entire batch reverts. Emits a `PaymentCreated` event for
+    /// invalid the entire batch reverts with `Error::BatchValidationFailed`.
+    /// All failing items are checked (not just the first) and published in a
+    /// `BatchValidationFailed` event as `Vec<BatchItemError>`, each carrying the
+    /// item's index, payment ID and reason. Emits a `PaymentCreated` event for
     /// each created payment, matching the NestJS service event log. After all
     /// per-payment events, emits a single `BatchCreated` summary event
     /// (issue #1485) so the indexer can confirm a batch in one event rather
@@ -116,7 +144,7 @@ impl BatchPaymentContract {
         env: Env,
         merchant: Address,
         payments: Vec<PaymentInput>,
-    ) -> Vec<BytesN<32>> {
+    ) -> Result<Vec<BytesN<32>>, Error> {
         merchant.require_auth();
 
         let min_amount: i128 = env
@@ -138,43 +166,51 @@ impl BatchPaymentContract {
             panic!("batch exceeds maximum of 20 payments");
         }
 
-        // ── Validation pass (all items checked before any state write) ────────
-        for i in 0..count {
-            let item = payments.get(i).unwrap();
-            if item.amount < min_amount || item.amount > max_amount {
-                panic!("payment amount outside configured limits");
-            }
-            if item.memo.len() == 0 {
-                panic!("payment at index {}: memo must not be empty", i);
-            }
-        }
-
-        // ── Creation pass ─────────────────────────────────────────────────────
-        let mut payment_ids: Vec<BytesN<32>> = vec![&env];
-
         // Issue #1024: a monotonically increasing per-contract counter,
         // hashed together with the merchant and payment contents, so two
         // merchants (or the same merchant twice) landing in the same ledger
         // can never derive the same payment ID.
-        let mut counter: u64 = env
+        let counter: u64 = env
             .storage()
             .instance()
             .get(&DataKey::Counter)
             .unwrap_or(0u64);
 
+        // ── Validation pass (all items checked before any state write) ────────
+        // Every failing item is collected so the caller can fix them all at once.
+        let mut failures: Vec<BatchItemError> = vec![&env];
+        for i in 0..count {
+            let item = payments.get(i).unwrap();
+            let error = if item.amount < min_amount || item.amount > max_amount {
+                Some(Error::AmountOutOfLimits)
+            } else if item.memo.len() == 0 {
+                Some(Error::EmptyMemo)
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                failures.push_back(BatchItemError {
+                    index: i,
+                    payment_id: Self::derive_payment_id(&env, &merchant, counter + i as u64),
+                    error,
+                });
+            }
+        }
+        if !failures.is_empty() {
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "BatchValidationFailed"),),
+                failures,
+            );
+            return Err(Error::BatchValidationFailed);
+        }
+
+        // ── Creation pass ─────────────────────────────────────────────────────
+        let mut payment_ids: Vec<BytesN<32>> = vec![&env];
+
         for i in 0..count {
             let item = payments.get(i).unwrap();
 
-            let new_counter = counter + i as u64;
-            let mut seed_bytes = soroban_sdk::vec![&env];
-            seed_bytes.extend_from_array(&(env.ledger().sequence() as u64).to_be_bytes());
-            seed_bytes.extend_from_array(&new_counter.to_be_bytes());
-            seed_bytes.extend_from_array(&merchant.clone().to_xdr(&env).to_bytes().as_ref());
-
-            let id_bytes: BytesN<32> = env
-                .crypto()
-                .sha256(&seed_bytes)
-                .into();
+            let id_bytes = Self::derive_payment_id(&env, &merchant, counter + i as u64);
 
             // Emit PaymentCreated event — one per batch entry.
             env.events().publish(
@@ -200,7 +236,7 @@ impl BatchPaymentContract {
             },
         );
 
-        payment_ids
+        Ok(payment_ids)
     }
 
     /// Returns the on-chain record for a previously created payment, if any.
@@ -226,5 +262,18 @@ impl BatchPaymentContract {
             .get(&DataKey::MaxAmount)
             .unwrap_or_else(|| panic!("contract not initialized"));
         (min_amount, max_amount)
+    }
+}
+
+impl BatchPaymentContract {
+    /// Derives a payment ID from the ledger sequence, the per-contract
+    /// counter value for this payment, and the merchant.
+    fn derive_payment_id(env: &Env, merchant: &Address, counter: u64) -> BytesN<32> {
+        let mut seed_bytes = soroban_sdk::vec![env];
+        seed_bytes.extend_from_array(&(env.ledger().sequence() as u64).to_be_bytes());
+        seed_bytes.extend_from_array(&counter.to_be_bytes());
+        seed_bytes.extend_from_array(&merchant.clone().to_xdr(env).to_bytes().as_ref());
+
+        env.crypto().sha256(&seed_bytes).into()
     }
 }
