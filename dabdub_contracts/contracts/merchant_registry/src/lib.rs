@@ -59,9 +59,14 @@ use soroban_sdk::{
 };
 
 /// Lifecycle states for a registered merchant.
+///
+/// `NotFound` is returned by `is_approved` for addresses that have no merchant
+/// record, so callers can tell an unregistered merchant apart from a
+/// registered-but-suspended one.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum MerchantStatus {
+    NotFound,
     Active,
     Suspended,
     Terminated,
@@ -91,18 +96,16 @@ pub struct MerchantRecord {
 
 /// Rich merchant status query result.
 ///
-/// Unlike the boolean conveniences (`is_approved`, `is_merchant_active`,
-/// `is_kyc_verified`), which collapse "unregistered" and "registered but not
-/// meeting the condition" into the same `false`, this struct lets callers
-/// distinguish the exact reason a merchant is not usable.
+/// Unlike the boolean conveniences (`is_merchant_active`, `is_kyc_verified`),
+/// which collapse "unregistered" and "registered but not meeting the
+/// condition" into the same `false`, this struct lets callers distinguish the
+/// exact reason a merchant is not usable.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MerchantStatusInfo {
     /// `true` if a merchant record exists for the queried address.
     pub registered: bool,
-    /// Lifecycle state. For unregistered merchants this is left as `Active` as a
-    /// placeholder value because Soroban contract serialization does not support
-    /// nested `Option<T>` in a `#[contracttype]` payload.
+    /// Lifecycle state. For unregistered merchants this is `NotFound`.
     pub status: MerchantStatus,
     /// `true` only when registered and `status == Active`.
     pub is_active: bool,
@@ -125,6 +128,10 @@ const MAX_FEE_BPS: u32 = 1000;
 /// payloads would create oversized ledger entries, so registration rejects them.
 const MAX_METADATA_BYTES: u32 = 1024;
 
+/// Default cap on the number of registered merchants. Bounds registry growth
+/// so the index can never expand without limit.
+const DEFAULT_MAX_MERCHANTS: u32 = 10_000;
+
 /// Minimum native XLM balance a merchant account must hold to register:
 /// 2 XLM = 20_000_000 stroops (1 XLM = 10_000_000 stroops). Checked with a
 /// strict `>` comparison, so a balance of exactly 2 XLM is rejected. Accounts
@@ -139,6 +146,8 @@ pub enum Error {
     MetadataTooLarge = 1,
     /// Merchant's native XLM balance is not above {@link MIN_XLM_BALANCE_STROOPS} (2 XLM).
     InsufficientXlmBalance = 2,
+    /// Registration rejected because `max_merchants` has been reached.
+    RegistryFull = 3,
 }
 
 /// Storage keys used by the registry.
@@ -164,6 +173,13 @@ pub enum DataKey {
     /// Each entry is written independently, so registering merchant N does
     /// not touch any prior merchant's entry.
     MerchantAt(u32),
+    /// Admin-configurable cap on the number of registered merchants.
+    MaxMerchants,
+    /// Pending (timelocked) increase of `MaxMerchants`, awaiting execution.
+    PendingMaxMerchants,
+    /// Ledger sequence at which the pending `MaxMerchants` increase may be
+    /// applied.
+    PendingMaxMerchantsApplyLedger,
 }
 
 // ---------------------------------------------------------------------------
@@ -231,10 +247,24 @@ struct MerchantUpdatedEvent {
 }
 
 #[contracttype]
+#[contracttype]
+struct MaxMerchantsIncreaseScheduledEvent {
+    new_max_merchants: u32,
+    apply_ledger: u32,
+}
+
+#[contracttype]
+struct MaxMerchantsUpdatedEvent {
+    old_max_merchants: u32,
+    new_max_merchants: u32,
+}
+
+#[contracttype]
 struct MerchantCountryUpdatedEvent {
     merchant_id: Address,
     old_country: String,
     new_country: String,
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +284,9 @@ impl MerchantRegistryContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::XlmToken, &xlm_token);
         env.storage().instance().set(&DataKey::MerchantCount, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxMerchants, &DEFAULT_MAX_MERCHANTS);
     }
 
     // ------------------------------------------------------------------
@@ -354,6 +387,22 @@ impl MerchantRegistryContract {
             panic!("Merchant already registered");
         }
 
+        // Enforce the admin-configurable cap before writing anything, so the
+        // registry can never grow without bound.
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MerchantCount)
+            .unwrap_or(0);
+        let max_merchants: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxMerchants)
+            .unwrap_or(DEFAULT_MAX_MERCHANTS);
+        if count >= max_merchants {
+            panic!("{:?}", Error::RegistryFull);
+        }
+
         // Reject merchants that cannot pay for their own account reserves and
         // fees. Checked before any write so a failed registration leaves no state.
         let xlm_token: Address = env
@@ -375,14 +424,9 @@ impl MerchantRegistryContract {
         };
         env.storage().persistent().set(&key, &record);
 
-        // Append to the index in O(1): read the scalar count, write the new
-        // address into its own slot, then bump the count. No prior merchant
-        // entry is read or rewritten, and no single value grows with N.
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MerchantCount)
-            .unwrap_or(0);
+        // Append to the index in O(1): write the new address into its own
+        // slot, then bump the count. No prior merchant entry is read or
+        // rewritten, and no single value grows with N.
         env.storage()
             .persistent()
             .set(&DataKey::MerchantAt(count), &merchant.clone());
@@ -684,7 +728,7 @@ impl MerchantRegistryContract {
             }
             None => MerchantStatusInfo {
                 registered: false,
-                status: MerchantStatus::Active,
+                status: MerchantStatus::NotFound,
                 is_active: false,
                 is_suspended: false,
                 is_terminated: false,
@@ -714,9 +758,23 @@ impl MerchantRegistryContract {
         Self::get_merchant_status(env, merchant).is_kyc_verified
     }
 
-    /// Convenience query for approval status.
-    pub fn is_approved(env: Env, merchant: Address) -> bool {
-        Self::get_merchant_status(env, merchant).is_approved
+    /// Approval status of a merchant, distinguishing unregistered merchants
+    /// (`MerchantStatus::NotFound`) from registered ones (`Active`,
+    /// `Suspended`, `Terminated`).
+    ///
+    /// A merchant is approved only when it is registered, `Active`, and KYC
+    /// verified; in that case this returns `MerchantStatus::Active`. Any other
+    /// registered state returns the merchant's own status, and an address with
+    /// no record returns `MerchantStatus::NotFound`.
+    pub fn is_approved(env: Env, merchant: Address) -> MerchantStatus {
+        let info = Self::get_merchant_status(env, merchant);
+        if !info.registered {
+            return MerchantStatus::NotFound;
+        }
+        if info.is_approved {
+            return MerchantStatus::Active;
+        }
+        info.status
     }
 
     /// Return the total number of registered merchants.
