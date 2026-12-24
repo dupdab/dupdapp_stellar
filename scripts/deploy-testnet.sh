@@ -152,7 +152,7 @@ invoke_contract "$batch_payments_id" init \
 
 deploy_contract admin_auth admin_auth --super_admin "$DEPLOY_ADMIN"
 deploy_contract admin_timelock admin_timelock --admin "$DEPLOY_ADMIN"
-deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN"
+deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN" --xlm_token "$XLM_TOKEN"
 deploy_contract reconciliation reconciliation --admin "$DEPLOY_ADMIN"
 deploy_contract settlement_ledger settlement_ledger --admin "$DEPLOY_ADMIN"
 deploy_contract slippage_protection slippage_protection --admin "$DEPLOY_ADMIN"
