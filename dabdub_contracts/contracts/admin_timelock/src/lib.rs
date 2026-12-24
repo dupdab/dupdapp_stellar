@@ -4,12 +4,19 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, BytesN, Env,
+    Vec,
 };
 
 pub const VERSION: u32 = 1u32;
 pub const DEFAULT_MIN_DELAY_SECONDS: u64 = 86_400;
 pub const MAX_EXECUTION_WINDOW_SECONDS: u64 = 7 * 86_400;
+/// TTL applied to executed-operation markers so they do not bloat storage
+/// indefinitely (issue #1789).
+pub const EXECUTED_TTL_SECONDS: u64 = 90 * 86_400;
+/// Default cap on the number of simultaneously pending operations
+/// (issue #1790).
+pub const DEFAULT_MAX_PENDING_OPERATIONS: u32 = 20;
 
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +26,7 @@ pub enum Error {
     OperationExpired = 3,
     ContractVersionMismatch = 4,
     OperationMismatch = 5,
+    TooManyPendingOperations = 6,
 }
 
 #[contracttype]
@@ -30,6 +38,8 @@ pub enum DataKey {
     Executor(BytesN<32>),
     Executed(BytesN<32>),
     Version,
+    PendingCount,
+    MaxPendingOperations,
 }
 
 /// A single pending operation stored in contract state.
@@ -74,6 +84,12 @@ impl AdminTimelockContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::MinDelay, &min_delay);
         env.storage().instance().set(&DataKey::Version, &VERSION);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingCount, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxPendingOperations, &DEFAULT_MAX_PENDING_OPERATIONS);
     }
 
     pub fn get_version(env: Env) -> u32 {
@@ -100,6 +116,26 @@ impl AdminTimelockContract {
         Ok(())
     }
 
+    pub fn get_max_pending_operations(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxPendingOperations)
+            .unwrap_or(DEFAULT_MAX_PENDING_OPERATIONS)
+    }
+
+    pub fn set_max_pending_operations(
+        env: Env,
+        caller: Address,
+        max_pending: u32,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxPendingOperations, &max_pending);
+        Ok(())
+    }
+
     pub fn set_executor(env: Env, caller: Address, action_id: BytesN<32>, executor: Address) {
         caller.require_auth();
         Self::require_admin(&env, &caller);
@@ -120,12 +156,18 @@ impl AdminTimelockContract {
             .has(&DataKey::Executed(op_id))
     }
 
-    pub fn queue_action(env: Env, proposer: Address, action_id: BytesN<32>) -> QueuedAction {
+    pub fn queue_action(
+        env: Env,
+        proposer: Address,
+        action_id: BytesN<32>,
+    ) -> Result<QueuedAction, Error> {
         proposer.require_auth();
+        Self::check_pending_capacity(&env)?;
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
         let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
+        Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
@@ -146,6 +188,7 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .set(&DataKey::Pending(action_id.clone()), &pending);
+        Self::bump_pending_count(&env);
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
@@ -158,13 +201,13 @@ impl AdminTimelockContract {
             ),
         );
 
-        QueuedAction {
+        Ok(QueuedAction {
             action_id,
             execute_after,
             executable_at: execute_after,
             expires_at,
             operations: Vec::new(&env),
-        }
+        })
     }
 
     pub fn queue_batch(
@@ -172,12 +215,14 @@ impl AdminTimelockContract {
         proposer: Address,
         batch_id: BytesN<32>,
         ops: Vec<BytesN<32>>,
-    ) -> QueuedAction {
+    ) -> Result<QueuedAction, Error> {
         proposer.require_auth();
+        Self::check_pending_capacity(&env)?;
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
         let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
+        Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
@@ -197,6 +242,7 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .set(&DataKey::Pending(batch_id.clone()), &pending);
+        Self::bump_pending_count(&env);
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
@@ -209,13 +255,13 @@ impl AdminTimelockContract {
             ),
         );
 
-        QueuedAction {
+        Ok(QueuedAction {
             action_id: batch_id,
             execute_after,
             executable_at: execute_after,
             expires_at,
             operations: ops,
-        }
+        })
     }
 
     pub fn execute_action(env: Env, caller: Address, action_id: BytesN<32>) -> Result<(), Error> {
@@ -238,6 +284,7 @@ impl AdminTimelockContract {
             env.storage()
                 .persistent()
                 .remove(&DataKey::Pending(action_id.clone()));
+            Self::decrement_pending_count(&env);
             env.events().publish(
                 (soroban_sdk::Symbol::new(&env, "op_expired"),),
                 (action_id,),
@@ -248,9 +295,11 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .remove(&DataKey::Pending(action_id.clone()));
+        Self::decrement_pending_count(&env);
         env.storage()
             .persistent()
-            .set(&DataKey::Executed(action_id.clone()), &true);
+            .remove(&DataKey::Executor(action_id.clone()));
+        Self::mark_executed(&env, &action_id);
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_executed"),),
@@ -279,6 +328,7 @@ impl AdminTimelockContract {
             env.storage()
                 .persistent()
                 .remove(&DataKey::Pending(batch_id.clone()));
+            Self::decrement_pending_count(&env);
             env.events().publish(
                 (soroban_sdk::Symbol::new(&env, "op_expired"),),
                 (batch_id,),
@@ -289,11 +339,13 @@ impl AdminTimelockContract {
         env.storage()
             .persistent()
             .remove(&DataKey::Pending(batch_id.clone()));
+        Self::decrement_pending_count(&env);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Executor(batch_id.clone()));
 
         for op in pending.operations.iter() {
-            env.storage()
-                .persistent()
-                .set(&DataKey::Executed(op.clone()), &true);
+            Self::mark_executed(&env, &op);
         }
 
         env.events().publish(
@@ -305,14 +357,70 @@ impl AdminTimelockContract {
 
     pub fn cancel_timelock(env: Env, caller: Address, action_id: BytesN<32>) {
         caller.require_auth();
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Pending(action_id.clone()));
+        let key = DataKey::Pending(action_id.clone());
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().remove(&key);
+            Self::decrement_pending_count(&env);
+        }
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_cancelled"),),
             (action_id, caller),
         );
+    }
+
+    /// Reject a new queued operation once the configured cap on pending
+    /// operations has been reached (issue #1790).
+    fn check_pending_capacity(env: &Env) -> Result<(), Error> {
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCount)
+            .unwrap_or(0);
+        if count >= Self::get_max_pending_operations(env.clone()) {
+            return Err(Error::TooManyPendingOperations);
+        }
+        Ok(())
+    }
+
+    fn bump_pending_count(env: &Env) {
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCount)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingCount, &(count + 1));
+    }
+
+    fn decrement_pending_count(env: &Env) {
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCount)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingCount, &count.saturating_sub(1));
+    }
+
+    /// Record an executed operation marker with a bounded 90-day TTL so
+    /// executed operations do not remain in storage indefinitely.
+    fn mark_executed(env: &Env, op_id: &BytesN<32>) {
+        let key = DataKey::Executed(op_id.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, EXECUTED_TTL_SECONDS, EXECUTED_TTL_SECONDS);
+    }
+
+    /// Rejects any queued operation whose `execute_after` is closer than the
+    /// hard minimum delay to `now`, regardless of the stored `min_delay`.
+    fn validate_execute_after(env: &Env, now: u64, execute_after: u64) {
+        if execute_after < now + DEFAULT_MIN_DELAY_SECONDS {
+            panic_with_error!(env, Error::TimelockTooShort);
+        }
     }
 
     fn require_admin(env: &Env, caller: &Address) {

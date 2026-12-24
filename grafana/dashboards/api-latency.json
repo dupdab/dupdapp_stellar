@@ -9,6 +9,7 @@
     {
       "id": 1,
       "title": "p95 Latency by Endpoint",
+      "description": "95th percentile HTTP request duration per route over the last 5 minutes. Alerts when any route exceeds 2s.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 10 },
       "targets": [
@@ -51,6 +52,7 @@
     {
       "id": 2,
       "title": "p50 / p95 / p99 Overall",
+      "description": "Overall request latency percentiles across all routes: p50 (median), p95 and p99.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 10, "w": 24, "h": 4 },
       "targets": [
