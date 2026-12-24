@@ -13,8 +13,11 @@ Closes #
 
 ## Checklist
 
+- [ ] Read [CONTRIBUTING.md](../CONTRIBUTING.md) and followed the branch naming convention
 - [ ] Tests added/updated and passing (test coverage for the change)
+- [ ] `cargo fmt --all -- --check` and `cargo clippy --locked -- -D warnings` pass
 - [ ] `CHANGELOG.md` updated
+- [ ] `Cargo.lock` updated if dependencies changed
 - [ ] Documentation updated (if applicable)
 
 ## Additional notes

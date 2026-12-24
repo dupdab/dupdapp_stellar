@@ -1,0 +1,80 @@
+# Codecov configuration (issue #1803).
+#
+# Coverage is measured per contract by cargo-tarpaulin in CI and uploaded
+# under one flag per contract, so a single contract's coverage is never
+# hidden behind a combined workspace total. Every flag carries a 60% target:
+# a contract below 60% line coverage fails the Codecov check.
+coverage:
+  precision: 2
+  round: down
+  range: "60...100"
+  status:
+    project:
+      default:
+        target: 60%
+        threshold: 0%
+    patch:
+      default:
+        target: 60%
+        threshold: 0%
+
+flag_management:
+  default_rules:
+    carryforward: true
+  individual_flags:
+    - name: admin-auth
+      paths:
+        - dabdub_contracts/contracts/admin_auth/
+    - name: admin-timelock
+      paths:
+        - dabdub_contracts/contracts/admin_timelock/
+    - name: batch-payments
+      paths:
+        - dabdub_contracts/contracts/batch_payments/
+    - name: contract_registry
+      paths:
+        - dabdub_contracts/contracts/contract_registry/
+    - name: fee-calculator
+      paths:
+        - dabdub_contracts/contracts/fee_calculator/
+    - name: fee_distributor
+      paths:
+        - dabdub_contracts/contracts/fee_distributor/
+    - name: liquidity-router
+      paths:
+        - dabdub_contracts/contracts/liquidity_router/
+    - name: merchant-registry
+      paths:
+        - dabdub_contracts/contracts/merchant_registry/
+    - name: multisig-admin
+      paths:
+        - dabdub_contracts/contracts/multisig_admin/
+    - name: payment-escrow
+      paths:
+        - dabdub_contracts/contracts/payment_escrow/
+    - name: payment-request
+      paths:
+        - dabdub_contracts/contracts/payment_request/
+    - name: platform-stats
+      paths:
+        - dabdub_contracts/contracts/platform_stats/
+    - name: rbac-access
+      paths:
+        - dabdub_contracts/contracts/rbac_access/
+    - name: reconciliation
+      paths:
+        - dabdub_contracts/contracts/reconciliation/
+    - name: settlement_ledger
+      paths:
+        - dabdub_contracts/contracts/settlement_ledger/
+    - name: slippage-protection
+      paths:
+        - dabdub_contracts/contracts/slippage_protection/
+    - name: stellar_confirmations
+      paths:
+        - dabdub_contracts/contracts/stellar_confirmations/
+
+comment:
+  layout: "reach,diff,flags,files"
+  behavior: default
+  require_changes: false

@@ -61,9 +61,10 @@ attacker from racing to apply an admin operation before the proposer cancels it:
 Off-chain monitoring can subscribe to these events to detect and alert on
 pending high-risk operations before they take effect:
 
-- `OperationQueued { op_id, operation, proposer, execute_after }` — emitted when
-  an operation is queued; includes the operation id, the operation payload, the
-  proposer, and the earliest executable ledger.
+- `OperationQueued { op_id, operation, proposer, execute_after, execute_after_timestamp }` —
+  emitted when an operation is queued; includes the operation id, the operation
+  payload, the proposer, the earliest executable ledger, and the earliest
+  executable Unix timestamp (seconds) so off-chain monitors can show a countdown.
 - `OperationExecuted { op_id, executed_by }` — emitted when a queued operation is
   applied after the delay; includes the operation id and the caller that executed it.
 - `OperationCancelled { op_id, cancelled_by }` — emitted when a queued operation is

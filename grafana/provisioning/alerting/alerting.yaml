@@ -27,3 +27,25 @@ rules:
           description: "The application is emitting more than 10 error logs per minute. Currently {{ $values.A.Value }} errors/min."
         labels:
           severity: "critical"
+
+      - uid: "promtail-no-logs"
+        title: "Promtail Target Down / No Log Lines Received"
+        condition: "A"
+        data:
+          - refId: "A"
+            queryType: "range"
+            datasourceUid: "Loki"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              refId: "A"
+              expr: 'sum(count_over_time({job="backend-logs"}[5m])) == 0'
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: "Promtail target down or no log lines received in 5 minutes"
+          description: "No log lines have been received from the Promtail backend-logs target in the last 5 minutes. Check that Promtail is running and that PROMTAIL_LOG_PATH points at the log directory."
+        labels:
+          severity: "critical"

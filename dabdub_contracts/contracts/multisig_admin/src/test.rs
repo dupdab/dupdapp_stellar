@@ -370,6 +370,65 @@ fn test_signer_removal_allowed_after_timelock() {
 }
 
 // ---------------------------------------------------------------------------
+// Atomic signer set replacement (#1795)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_replace_signers_is_atomic_and_timelocked() {
+    let (env, client, admin1, _admin2, _admin3) = setup_env();
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let new_signers = vec![&env, s1.clone(), s2.clone()];
+
+    // First call records the timelock unlock and refuses to write yet.
+    let res = client.try_replace_signers(&admin1, &new_signers, &2);
+    assert!(res.is_err());
+    // Signer set is unchanged: the old admins are still in place.
+    assert_eq!(client.get_admins().len(), 3);
+
+    // After the timelock elapses the replacement applies atomically.
+    env.ledger().with_mut(|li| {
+        li.timestamp = li.timestamp.saturating_add(SIGNER_TIMELOCK_SECS);
+    });
+    client.replace_signers(&admin1, &new_signers, &2);
+
+    let admins = client.get_admins();
+    assert_eq!(admins.len(), 2);
+    assert_eq!(admins.get(0).unwrap(), s1);
+    assert_eq!(admins.get(1).unwrap(), s2);
+    assert_eq!(client.get_threshold(), 2);
+}
+
+#[test]
+fn test_replace_signers_rejects_duplicates_before_writing() {
+    let (env, client, admin1, _admin2, _admin3) = setup_env();
+
+    let s1 = Address::generate(&env);
+    let dup = vec![&env, s1.clone(), s1.clone()];
+
+    let res = client.try_replace_signers(&admin1, &dup, &2);
+    assert!(res.is_err());
+    // Nothing was written: original signer set intact.
+    assert_eq!(client.get_admins().len(), 3);
+}
+
+#[test]
+fn test_replace_signers_rejects_invalid_quorum_before_writing() {
+    let (env, client, admin1, _admin2, _admin3) = setup_env();
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let new_signers = vec![&env, s1, s2];
+
+    // Quorum larger than the signer set is rejected.
+    assert!(client.try_replace_signers(&admin1, &new_signers, &3).is_err());
+    // Zero quorum is rejected.
+    assert!(client.try_replace_signers(&admin1, &new_signers, &0).is_err());
+    assert_eq!(client.get_admins().len(), 3);
+}
+
+// ---------------------------------------------------------------------------
 // Signer cap (#1544)
 // ---------------------------------------------------------------------------
 
