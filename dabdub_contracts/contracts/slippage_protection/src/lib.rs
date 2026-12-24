@@ -2,11 +2,18 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100; // 1%
-const DEFAULT_TWAP_WINDOW: u32 = 10; // ledgers
+const MIN_TWAP_WINDOW: u32 = 12; // ledgers (~1 minute at 5s/ledger)
+const DEFAULT_TWAP_WINDOW: u32 = 12; // ledgers
 const MAX_TWAP_WINDOW: u32 = 1_000; // ledgers
+
+#[contracterror]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    TwapWindowTooShort = 1,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -206,11 +213,20 @@ impl SlippageProtectionContract {
     }
 
     /// Admin: set the TWAP window (in ledgers) used for slippage reference
-    /// prices. Must be between 1 and MAX_TWAP_WINDOW ledgers.
-    pub fn set_twap_window(env: Env, caller: soroban_sdk::Address, window: u32) {
+    /// prices. Must be between MIN_TWAP_WINDOW and MAX_TWAP_WINDOW ledgers.
+    /// A window shorter than MIN_TWAP_WINDOW degenerates to a spot price and
+    /// is rejected with `Error::TwapWindowTooShort`.
+    pub fn set_twap_window(
+        env: Env,
+        caller: soroban_sdk::Address,
+        window: u32,
+    ) -> Result<(), Error> {
         caller.require_auth();
         Self::require_admin(&env, &caller);
-        if window == 0 || window > MAX_TWAP_WINDOW {
+        if window < MIN_TWAP_WINDOW {
+            return Err(Error::TwapWindowTooShort);
+        }
+        if window > MAX_TWAP_WINDOW {
             panic!("window out of bounds");
         }
 
@@ -224,6 +240,7 @@ impl SlippageProtectionContract {
                 new_window: window,
             },
         );
+        Ok(())
     }
 
     pub fn get_max_slippage(env: Env) -> u32 {
