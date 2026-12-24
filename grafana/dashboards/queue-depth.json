@@ -9,6 +9,7 @@
     {
       "id": 1,
       "title": "Queue Depth by Queue",
+      "description": "Number of pending messages per queue over time. Alerts when any queue exceeds 1000 messages.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 0, "w": 16, "h": 8 },
       "targets": [
@@ -40,6 +41,7 @@
     {
       "id": 2,
       "title": "Processing Rate (msg/s)",
+      "description": "Rate of messages processed per queue, in messages per second.",
       "type": "timeseries",
       "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 },
       "targets": [
@@ -54,6 +56,7 @@
     {
       "id": 3,
       "title": "Current Queue Depths",
+      "description": "Instantaneous pending message count per queue. Yellow at 500, red at 1000.",
       "type": "bargauge",
       "gridPos": { "x": 0, "y": 8, "w": 12, "h": 6 },
       "targets": [
@@ -80,6 +83,7 @@
     {
       "id": 4,
       "title": "Failed Jobs (1h)",
+      "description": "Count of failed queue jobs per queue over the last hour. Yellow at 10, red at 50.",
       "type": "stat",
       "gridPos": { "x": 12, "y": 8, "w": 12, "h": 6 },
       "targets": [

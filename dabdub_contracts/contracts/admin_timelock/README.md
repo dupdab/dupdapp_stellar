@@ -61,9 +61,10 @@ attacker from racing to apply an admin operation before the proposer cancels it:
 Off-chain monitoring can subscribe to these events to detect and alert on
 pending high-risk operations before they take effect:
 
-- `OperationQueued { op_id, operation, proposer, execute_after }` — emitted when
-  an operation is queued; includes the operation id, the operation payload, the
-  proposer, and the earliest executable ledger.
+- `OperationQueued { op_id, operation, proposer, execute_after, execute_after_timestamp }` —
+  emitted when an operation is queued; includes the operation id, the operation
+  payload, the proposer, the earliest executable ledger, and the earliest
+  executable Unix timestamp (seconds) so off-chain monitors can show a countdown.
 - `OperationExecuted { op_id, executed_by }` — emitted when a queued operation is
   applied after the delay; includes the operation id and the caller that executed it.
 - `OperationCancelled { op_id, cancelled_by }` — emitted when a queued operation is
@@ -91,7 +92,9 @@ All mutating entry points require the stored admin's authorisation, except
 The `Admin` address is a high-value mainnet key. It must never be generated on a
 networked machine. The full procedure for generating, storing, and recovering
 this key (and the `multisig_admin` keys) is documented in
-[`docs/security/key-ceremony.md`](../../../docs/security/key-ceremony.md).
+[`docs/security/admin-key-ceremony.md`](../../../docs/security/admin-key-ceremony.md), with
+storage and rotation guidance in
+[`docs/security/key-management.md`](../../../docs/security/key-management.md).
 
 In short:
 
@@ -118,4 +121,5 @@ In short:
 
 - [`admin_auth`](../admin_auth/README.md) — authorisation primitives used to gate admin-only entry points.
 - [`access_control`](../access_control/README.md) — role checks that scheduled operations may target.
-- [`docs/security/key-ceremony.md`](../../../docs/security/key-ceremony.md) — mainnet admin key ceremony and disaster recovery.
+- [`docs/security/admin-key-ceremony.md`](../../../docs/security/admin-key-ceremony.md) — mainnet admin key ceremony and disaster recovery.
+- [`docs/security/key-management.md`](../../../docs/security/key-management.md) — admin key storage, hardware wallet, offline signing, rotation, and timelock bypass guidance.

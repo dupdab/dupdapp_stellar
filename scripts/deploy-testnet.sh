@@ -9,19 +9,6 @@ RPC_URL="${STELLAR_TESTNET_RPC_URL:-https://soroban-testnet.stellar.org}"
 NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 SOURCE_ACCOUNT="${SOROBAN_SOURCE_ACCOUNT:-deployer}"
 
-if ! command -v stellar >/dev/null 2>&1; then
-  echo "error: stellar CLI is required (install stellar-cli)" >&2
-  exit 1
-fi
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "error: cargo is required to build the contracts" >&2
-  exit 1
-fi
-if ! command -v node >/dev/null 2>&1; then
-  echo "error: node is required to write deployments/testnet.json" >&2
-  exit 1
-fi
-
 required_vars=(
   DEPLOY_ADMIN
   RBAC_SUPER_ADMIN
@@ -45,14 +32,31 @@ required_vars=(
   BATCH_PAYMENTS_MAX_AMOUNT
 )
 
-missing=0
+missing_vars=()
 for variable in "${required_vars[@]}"; do
   if [[ -z "${!variable:-}" ]]; then
-    echo "error: $variable must be set before deploying to testnet" >&2
-    missing=1
+    missing_vars+=("$variable")
   fi
 done
-if [[ "$missing" -ne 0 ]]; then
+if [[ "${#missing_vars[@]}" -ne 0 ]]; then
+  echo "error: missing required environment variables for testnet deployment:" >&2
+  for variable in "${missing_vars[@]}"; do
+    echo "  - $variable" >&2
+  done
+  echo "See .env.deploy.example for the full list of required variables." >&2
+  exit 1
+fi
+
+if ! command -v stellar >/dev/null 2>&1; then
+  echo "error: stellar CLI is required (install stellar-cli)" >&2
+  exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo is required to build the contracts" >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "error: node is required to write deployments/testnet.json" >&2
   exit 1
 fi
 
@@ -85,28 +89,58 @@ NODE
 save_contract_id() {
   local name="$1"
   local contract_id="$2"
-  CONTRACT_NAME="$name" CONTRACT_ID="$contract_id" node - "$DEPLOYMENTS_FILE" <<'NODE'
+  local wasm_sha256="$3"
+  CONTRACT_NAME="$name" CONTRACT_ID="$contract_id" WASM_SHA256="$wasm_sha256" node - "$DEPLOYMENTS_FILE" <<'NODE'
 const fs = require("node:fs");
 const [file] = process.argv.slice(2);
 const deployment = JSON.parse(fs.readFileSync(file, "utf8"));
-deployment.contracts[process.env.CONTRACT_NAME] = process.env.CONTRACT_ID;
+deployment.contracts[process.env.CONTRACT_NAME] = {
+  contract_id: process.env.CONTRACT_ID,
+  wasm_sha256: process.env.WASM_SHA256,
+};
 fs.writeFileSync(file, JSON.stringify(deployment, null, 2) + "\n");
 NODE
   printf -v "${name}_id" '%s' "$contract_id"
   export "${name}_id"
-  echo "Deployed $name: $contract_id"
+  echo "Deployed $name: $contract_id (wasm sha256 $wasm_sha256)"
+}
+
+# Contracts that must already be deployed before a given contract can be
+# deployed. Mirrors the "Deployment Order" section of
+# docs/deployment_configuration.md.
+declare -A DEPLOY_DEPENDENCIES=(
+  [fee_calculator]="settlement_ledger"
+  [payment_escrow]="merchant_registry"
+)
+
+require_dependencies() {
+  local name="$1"
+  local deps="${DEPLOY_DEPENDENCIES[$name]:-}"
+  [[ -z "$deps" ]] && return 0
+  local dep
+  for dep in $deps; do
+    local dep_var="${dep}_id"
+    if [[ -z "${!dep_var:-}" ]]; then
+      echo "error: cannot deploy $name before $dep (deployment order violation; see docs/deployment_configuration.md)" >&2
+      exit 1
+    fi
+  done
 }
 
 deploy_contract() {
   local name="$1"
   local wasm_name="$2"
   shift 2
+  require_dependencies "$name"
   local wasm="$WASM_DIR/$wasm_name.wasm"
   local output
   if [[ ! -f "$wasm" ]]; then
     echo "error: expected WASM not found: $wasm" >&2
     exit 1
   fi
+
+  local wasm_sha256
+  wasm_sha256="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));' "$wasm")"
 
   if [[ "$#" -gt 0 ]]; then
     output="$(stellar contract deploy --wasm "$wasm" --source "$SOURCE_ACCOUNT" --network testnet -- "$@" 2>&1)"
@@ -120,7 +154,11 @@ deploy_contract() {
     printf '%s\n' "$output" >&2
     exit 1
   fi
-  save_contract_id "$name" "$contract_id"
+  save_contract_id "$name" "$contract_id" "$wasm_sha256"
+  if ! stellar contract info --id "$contract_id" --network testnet >/dev/null 2>&1; then
+    echo "error: deployed contract ID $contract_id for $name was not found on-chain" >&2
+    exit 1
+  fi
 }
 
 invoke_contract() {
@@ -152,7 +190,7 @@ invoke_contract "$batch_payments_id" init \
 
 deploy_contract admin_auth admin_auth --super_admin "$DEPLOY_ADMIN"
 deploy_contract admin_timelock admin_timelock --admin "$DEPLOY_ADMIN"
-deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN"
+deploy_contract merchant_registry merchant_registry --admin "$DEPLOY_ADMIN" --xlm_token "$XLM_TOKEN"
 deploy_contract reconciliation reconciliation --admin "$DEPLOY_ADMIN"
 deploy_contract settlement_ledger settlement_ledger --admin "$DEPLOY_ADMIN"
 deploy_contract slippage_protection slippage_protection --admin "$DEPLOY_ADMIN"
@@ -208,3 +246,7 @@ done
 
 echo "All 17 contracts deployed to $RPC_URL"
 echo "Contract IDs recorded in $DEPLOYMENTS_FILE"
+
+echo "Verifying recorded contract IDs against the network..."
+DEPLOYMENTS_DIR="$(dirname "$DEPLOYMENTS_FILE")" STELLAR_NETWORK=testnet \
+  bash "$ROOT_DIR/scripts/verify-deployment.sh"
