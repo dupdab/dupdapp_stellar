@@ -2,7 +2,16 @@
 
 mod test;
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env, Vec,
+};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    InvalidAmount = 1,
+}
 
 /// Hard ceiling for a single-transaction fee amount in stroops.
 /// Prevents an integer overflow in `amount * fee_bps` when both are large.
@@ -14,6 +23,22 @@ const LEDGERS_PER_30_DAYS: u32 = 172_800;
 const WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 const BPS_DENOMINATOR: i128 = 10_000;
 const DEFAULT_MIN_FEE_BPS: u32 = 10;
+
+/// Number of decimal places for the only denomination this contract accepts
+/// (USDC on Stellar, issue #1770).
+pub const USDC_DECIMALS: u32 = 7;
+
+/// 1 USDC expressed in microUSDC (smallest unit, 7 decimals).
+pub const ONE_USDC: i128 = 10_000_000;
+
+/// Denomination accepted by `calculate_fee`. Amounts are always expressed in
+/// microUSDC (7 decimals) so the fee percentage is never applied to raw
+/// amounts of differing units (issue #1770).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Denomination {
+    Usdc,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -59,12 +84,23 @@ pub struct FeeTiersUpdatedEvent {
     pub tiers: Vec<FeeTier>,
 }
 
+/// Emitted whenever the fee tier table is replaced (issue #1769).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeConfigUpdated {
+    pub old_tiers: Vec<FeeTier>,
+    pub new_tiers: Vec<FeeTier>,
+    pub updated_by: Address,
+    pub updated_at: u64,
+}
+
 #[contract]
 pub struct FeeCalculatorContract;
 
 #[contractimpl]
 impl FeeCalculatorContract {
     pub fn __constructor(env: Env, admin: Address, tiers: Vec<FeeTier>, min_fee_bps: u32) {
+        let tiers = Self::sort_tiers(tiers);
         Self::validate_tiers(&tiers);
         if min_fee_bps > 10_000 {
             panic!("min_fee_bps must be <= 10000");
@@ -82,14 +118,30 @@ impl FeeCalculatorContract {
     pub fn set_fee_tiers(env: Env, caller: Address, tiers: Vec<FeeTier>) {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        let tiers = Self::sort_tiers(tiers);
         Self::validate_tiers(&tiers);
+        let old_tiers: Vec<FeeTier> = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeTiers)
+            .unwrap_or_else(|| Vec::new(&env));
         env.storage().instance().set(&DataKey::FeeTiers, &tiers);
 
         env.events().publish(
             ("FEE", "tiers_updated"),
             FeeTiersUpdatedEvent {
-                admin: caller,
-                tiers,
+                admin: caller.clone(),
+                tiers: tiers.clone(),
+            },
+        );
+
+        env.events().publish(
+            ("FEE", "config_updated"),
+            FeeConfigUpdated {
+                old_tiers,
+                new_tiers: tiers,
+                updated_by: caller,
+                updated_at: env.ledger().timestamp(),
             },
         );
     }
@@ -180,17 +232,25 @@ impl FeeCalculatorContract {
             .expect("tiers not initialized")
     }
 
+    /// Compute the fee for `amount`, which must be denominated in microUSDC
+    /// (7 decimals). The denomination is explicit so callers cannot silently
+    /// pass amounts in a different unit (issue #1770).
     pub fn calculate_fee(
         env: Env,
         caller: Address,
         merchant: Address,
         amount: i128,
+        denomination: Denomination,
     ) -> (i128, i128, u32) {
         caller.require_auth();
         Self::require_authorized_caller(&env, &caller);
 
+        match denomination {
+            Denomination::Usdc => {}
+        }
+
         if amount <= 0 {
-            panic!("amount must be > 0");
+            panic_with_error!(&env, Error::InvalidAmount);
         }
         // Guard against overflow in amount * fee_bps (issue #1508).
         if amount > MAX_AMOUNT_FOR_FEE {
@@ -312,6 +372,24 @@ impl FeeCalculatorContract {
             }
         }
         panic!("Not authorized");
+    }
+
+    /// Returns the tiers ordered by ascending `threshold_usdc` (issue #1767).
+    /// Insertion sort keeps the ordering deterministic and avoids extra deps.
+    fn sort_tiers(tiers: Vec<FeeTier>) -> Vec<FeeTier> {
+        let mut sorted: Vec<FeeTier> = Vec::new(tiers.env());
+        for i in 0..tiers.len() {
+            let tier = tiers.get(i).unwrap();
+            let mut pos = sorted.len();
+            for j in 0..sorted.len() {
+                if tier.threshold_usdc < sorted.get(j).unwrap().threshold_usdc {
+                    pos = j;
+                    break;
+                }
+            }
+            sorted.insert(pos, tier);
+        }
+        sorted
     }
 
     fn validate_tiers(tiers: &Vec<FeeTier>) {
