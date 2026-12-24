@@ -49,11 +49,13 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
-    InvalidDisputeNote = 24,
-    AmountMismatch = 25,
-    TokenTransferFailed = 26,
-    AlreadyDeposited = 27,
-    RecipientNotAllowed = 28,
+    PaymentUnderDispute = 24,
+    InvalidPaymentId = 25,
+    InvalidDisputeNote = 26,
+    AmountMismatch = 27,
+    TokenTransferFailed = 28,
+    AlreadyDeposited = 29,
+    RecipientNotAllowed = 30,
 }
 
 #[contracttype]
@@ -155,6 +157,9 @@ pub enum DataKey {
     LargeReleaseThreshold,
     Payment(BytesN<32>),
     Version,
+    /// Minimum backend version required to operate against this contract
+    /// (issue #1756).
+    MinBackendVersion,
     /// Per-asset-type maximum single-payment amount in stroops (issue #1498).
     MaxPaymentAmount(AssetType),
     /// Reentrancy guard flag (issue #1494). Set to `true` while a guarded
@@ -258,6 +263,9 @@ const DEFAULT_DISPUTE_RESOLUTION_DELAY_LEDGERS: u32 = 2_160;
 const MAX_DISPUTE_NOTE_BYTES: u32 = 256;
 const EMERGENCY_SIGNER_COUNT: u32 = 3;
 const DEFAULT_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
+/// Minimum backend version required to operate against this contract
+/// (issue #1756). The backend refuses to start if its own version is lower.
+const MIN_BACKEND_VERSION: u32 = 1;
 const LARGE_RELEASE_THRESHOLD_USDC: i128 = 10_000;
 
 #[contract]
@@ -340,6 +348,9 @@ impl PaymentEscrowContract {
 
         // Initialize contract version to 1.
         env.storage().instance().set(&DataKey::Version, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinBackendVersion, &MIN_BACKEND_VERSION);
         Ok(())
     }
 
@@ -550,6 +561,16 @@ impl PaymentEscrowContract {
         env.storage().instance().get(&DataKey::Version).unwrap_or(0)
     }
 
+    /// Return the minimum backend version required to operate against this
+    /// contract (issue #1756). The backend queries this at startup and refuses
+    /// to start if its own version is below the returned value.
+    pub fn get_min_backend_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinBackendVersion)
+            .unwrap_or(MIN_BACKEND_VERSION)
+    }
+
     /// Return the currently pending upgrade hash and its apply ledger, if any.
     pub fn get_pending_upgrade(env: Env) -> Option<(BytesN<32>, u32)> {
         let hash: Option<BytesN<32>> = env.storage().instance().get(&DataKey::PendingUpgradeHash);
@@ -714,6 +735,11 @@ impl PaymentEscrowContract {
         Self::enter_reentrancy_guard(&env);
 
         customer.require_auth();
+
+        // Issue #1757: reject empty or all-zero payment IDs.
+        if payment_id.to_array().iter().all(|b| *b == 0) {
+            return Err(ContractError::InvalidPaymentId);
+        }
 
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
@@ -1561,7 +1587,7 @@ impl PaymentEscrowContract {
 
     fn require_releasable(env: &Env, payment: &PaymentEscrow) -> Result<(), ContractError> {
         if payment.status == PaymentStatus::Disputed {
-            return Err(ContractError::DisputeOpen);
+            return Err(ContractError::PaymentUnderDispute);
         }
         if payment.status == PaymentStatus::Released {
             return Err(ContractError::PaymentFullyReleased);
