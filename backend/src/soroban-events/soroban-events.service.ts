@@ -68,11 +68,39 @@ interface FeeConfigAuditEntry {
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
+const DEPLOYMENT_TOPIC = 'contract_deployed';
+const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
+// Issue #1782: liquidity_router emits RoutingFailed when every route fails.
+const ROUTING_FAILED_TOPIC = 'RoutingFailed';
+
+interface RoutingFailureEvent {
+  payment_id: string;
+  tried_routes: string[];
+  reason: string;
+}
+interface RbacAuditEntry {
+  event: 'RoleAssigned' | 'RoleRevoked';
+  account: string;
+  role: string;
+  actor: string;
+  timestamp: number;
+}
+
 interface ReconciliationEvent {
   event: 'ReconciliationPassed' | 'ReconciliationFailed';
   run_id: number;
   payments_checked: number | null;
   discrepancies_found: number | null;
+  timestamp: number;
+}
+
+interface FeeConfigAuditEntry {
+  event: 'FeeConfigUpdated';
+  old_tiers: unknown;
+  new_tiers: unknown;
+  updated_by: string;
+  updated_at: number;
+}
   timestamp: number;
 }
 
@@ -458,6 +486,7 @@ export class SorobanEventsService {
         this.indexReconciliationEvent(event);
         this.indexFeeConfigAuditEvent(event);
         await this.recordDeployment(event);
+        await this.recordRoutingFailure(event);
         await this.recordUpgrade(event);
       }
 

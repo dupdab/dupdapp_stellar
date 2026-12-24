@@ -34,6 +34,8 @@ pub enum DataKey {
     RouteDisabled(Route),
     // Issue #1517: Admin-configurable max oracle price age in seconds
     MaxOracleAgeSeconds,
+    // Issue #1781: Estimated Soroban instruction/transaction cost per route (in bps)
+    RouteCostBps(Route),
 }
 
 #[contracttype]
@@ -68,6 +70,17 @@ pub struct RouteSelected {
     pub rate: i128,
     pub amount_in: i128,
     pub amount_out: i128,
+}
+
+// Issue #1782: Event emitted when every candidate route fails for a
+// conversion, so the backend can raise an AdminAlert instead of failing
+// silently. `tried_routes` lists the routes attempted, in order.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutingFailed {
+    pub payment_id: u64,
+    pub tried_routes: Vec<Route>,
+    pub reason: Symbol,
 }
 
 #[soroban_sdk::contractclient(name = "AmmClient")]
@@ -118,6 +131,12 @@ const DEFAULT_MAX_ORACLE_AGE_SECONDS: u64 = 300;
 
 // Issue #1516: Consecutive failures after which a route's circuit opens.
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+// Issue #1781: Default estimated Soroban instruction/transaction cost, in bps,
+// applied to the SorobanAMM route when no admin override is configured. The
+// classic DEX path is a single Horizon submission and carries no Soroban
+// instruction cost, so it defaults to 0 bps.
+const DEFAULT_SOROBAN_ROUTE_COST_BPS: u32 = 50;
 
 fn require_router_admin(env: &Env, admin: &Address) -> Result<(), Error> {
     admin.require_auth();
@@ -478,6 +497,59 @@ impl LiquidityRouter {
         Ok(route)
     }
 
+    /// Issue #1781: Estimated Soroban instruction/transaction cost for `route`,
+    /// expressed in basis points of the quoted rate.
+    pub fn get_route_cost_bps(env: Env, route: Route) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RouteCostBps(route.clone()))
+            .unwrap_or(match route {
+                Route::SorobanAMM => DEFAULT_SOROBAN_ROUTE_COST_BPS,
+                Route::StellarClassicDEX => 0,
+            })
+    }
+
+    /// Issue #1781: Admin-gated setter for a route's estimated cost in bps.
+    pub fn set_route_cost_bps(env: Env, admin: Address, route: Route, cost_bps: u32) -> Result<(), Error> {
+        require_router_admin(&env, &admin)?;
+        if cost_bps > 10_000 {
+            return Err(Error::InvalidInput);
+        }
+        env.storage().instance().set(&DataKey::RouteCostBps(route.clone()), &cost_bps);
+        env.events()
+            .publish(("LIQUIDITY_ROUTER", "route_cost_updated"), (route, cost_bps));
+        Ok(())
+    }
+
+    /// Issue #1781: Scores a route as `rate * (1 - fee_adjustment)`, where the
+    /// fee adjustment is the route's estimated cost in bps. Returns the
+    /// effective rate scaled by `RATE_SCALE`.
+    pub fn score_route(env: Env, route: Route, rate: i128) -> i128 {
+        let cost_bps = Self::get_route_cost_bps(env, route) as i128;
+        rate * (10_000 - cost_bps) / 10_000
+    }
+
+    /// Issue #1781: Picks the route with the highest cost-adjusted score
+    /// between the Soroban AMM and the classic DEX for the given quoted rates.
+    /// A marginally better raw rate on a costlier route loses to a cheaper
+    /// overall route.
+    pub fn select_best_route(
+        env: Env,
+        soroban_rate: i128,
+        classic_rate: i128,
+    ) -> Result<Route, Error> {
+        if soroban_rate <= 0 || classic_rate <= 0 {
+            return Err(Error::InvalidInput);
+        }
+        let soroban_score = Self::score_route(env.clone(), Route::SorobanAMM, soroban_rate);
+        let classic_score = Self::score_route(env, Route::StellarClassicDEX, classic_rate);
+        if soroban_score >= classic_score {
+            Ok(Route::SorobanAMM)
+        } else {
+            Ok(Route::StellarClassicDEX)
+        }
+    }
+
     /// Issue #1517: Admin-gated setter for the maximum accepted oracle price age.
     pub fn set_max_oracle_age_seconds(env: Env, admin: Address, seconds: u64) -> Result<(), Error> {
         require_router_admin(&env, &admin)?;
@@ -567,6 +639,29 @@ impl LiquidityRouter {
     pub fn record_route_success(env: Env, admin: Address, route: Route) -> Result<(), Error> {
         require_router_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::RouteFailures(route), &0u32);
+        Ok(())
+    }
+
+    /// Issue #1782: Emits `RoutingFailed` when every candidate route failed for
+    /// a conversion. Called by the backend/relayer once all routes have been
+    /// exhausted so the failure is reported to the admin rather than dropped.
+    pub fn report_routing_failure(
+        env: Env,
+        payment_id: u64,
+        tried_routes: Vec<Route>,
+        reason: Symbol,
+    ) -> Result<(), Error> {
+        if tried_routes.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "RoutingFailed"),),
+            RoutingFailed {
+                payment_id,
+                tried_routes,
+                reason,
+            },
+        );
         Ok(())
     }
 

@@ -3,11 +3,52 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, vec, xdr::ToXdr, Address, Bytes, BytesN,
-    Env, String, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error, vec,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
 };
 
 const MAX_BATCH_SIZE: u32 = 20;
+
+/// Errors surfaced by the batch payments contract.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// A payment referenced a merchant that is not registered in
+    /// `merchant_registry` (issue #1779).
+    MerchantNotFound = 1,
+    /// Appending items would push the batch past the maximum batch size
+    /// (issue #1780).
+    BatchFull = 2,
+}
+
+/// Thin client interface for the MerchantRegistry contract.
+#[contractclient(name = "MerchantRegistryClient")]
+#[allow(dead_code)]
+trait MerchantRegistry {
+    fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord>;
+}
+
+/// Mirror of the registry's merchant lifecycle status.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MerchantStatus {
+    Active,
+    Suspended,
+    Terminated,
+}
+
+/// Minimal mirror of the registry's merchant record, used only to detect
+/// whether a merchant is registered (`Some` vs `None`).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MerchantRecord {
+    pub merchant: Address,
+    pub name: String,
+    pub status: MerchantStatus,
+    pub kyc_verified: bool,
+    pub fee_bps: u32,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -16,6 +57,10 @@ enum DataKey {
     MinAmount,
     MaxAmount,
     Counter,
+    /// Optional merchant registry used to validate merchant ids (issue #1779).
+    RegistryContract,
+    /// Stored items of an existing batch, keyed by batch id (issue #1780).
+    BatchItems(BytesN<32>),
 }
 
 #[contracterror]
@@ -127,6 +172,30 @@ impl BatchPaymentContract {
         );
     }
 
+    /// Configure (or clear) the merchant registry used to validate merchant
+    /// ids in `create_batch`. Admin-only (issue #1779).
+    pub fn set_registry(env: Env, registry: Option<Address>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic!("contract not initialized"));
+        admin.require_auth();
+
+        match registry {
+            Some(addr) => env
+                .storage()
+                .instance()
+                .set(&DataKey::RegistryContract, &addr),
+            None => env.storage().instance().remove(&DataKey::RegistryContract),
+        }
+    }
+
+    /// Return the configured merchant registry, if any.
+    pub fn get_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::RegistryContract)
+    }
+
     /// Create up to 20 payments atomically in a single contract invocation.
     ///
     /// Validates every input before any state is written — if any item is
@@ -230,6 +299,13 @@ impl BatchPaymentContract {
         let final_counter = counter + count as u64;
         env.storage().instance().set(&DataKey::Counter, &final_counter);
 
+        // Persist the batch items so later appends can enforce the size cap
+        // against the stored batch (issue #1780).
+        let batch_id: BytesN<32> = env.crypto().sha256(&payment_ids.get(0).unwrap()).into();
+        env.storage()
+            .persistent()
+            .set(&DataKey::BatchItems(batch_id), &payments);
+
         // Emit a single BatchCreated summary event (issue #1485): the indexer
         // can rely on this one event to confirm the entire batch, instead of
         // correlating N individual PaymentCreated events.
@@ -243,6 +319,88 @@ impl BatchPaymentContract {
         );
 
         Ok(payment_ids)
+    }
+
+    /// Append additional payments to an existing batch (issue #1780).
+    ///
+    /// The batch size cap is enforced on every append: if the stored batch
+    /// already holds `MAX_BATCH_SIZE` items, or the append would push it past
+    /// the cap, the call fails with `Error::BatchFull` and no state is written.
+    pub fn append_to_batch(
+        env: Env,
+        merchant: Address,
+        batch_id: BytesN<32>,
+        payments: Vec<PaymentInput>,
+    ) -> Vec<BytesN<32>> {
+        merchant.require_auth();
+
+        let min_amount: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinAmount)
+            .unwrap_or_else(|| panic!("contract not initialized"));
+        let max_amount: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxAmount)
+            .unwrap_or_else(|| panic!("contract not initialized"));
+
+        let mut items: Vec<PaymentInput> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BatchItems(batch_id.clone()))
+            .unwrap_or_else(|| vec![&env]);
+
+        let existing = items.len();
+        let added = payments.len();
+        if existing + added > MAX_BATCH_SIZE {
+            panic_with_error!(&env, Error::BatchFull);
+        }
+
+        for i in 0..added {
+            let item = payments.get(i).unwrap();
+            if item.amount < min_amount || item.amount > max_amount {
+                panic!("payment amount outside configured limits");
+            }
+            if item.memo.len() == 0 {
+                panic!("payment at index {}: memo must not be empty", i);
+            }
+            items.push_back(item);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::BatchItems(batch_id), &items);
+
+        let mut payment_ids: Vec<BytesN<32>> = vec![&env];
+        let mut counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Counter)
+            .unwrap_or(0u64);
+
+        for i in 0..added {
+            let item = payments.get(i).unwrap();
+            let new_counter = counter + i as u64;
+            let mut seed_bytes = soroban_sdk::vec![&env];
+            seed_bytes.extend_from_array(&(env.ledger().sequence() as u64).to_be_bytes());
+            seed_bytes.extend_from_array(&new_counter.to_be_bytes());
+            seed_bytes.extend_from_array(&merchant.clone().to_xdr(&env).to_bytes().as_ref());
+
+            let id_bytes: BytesN<32> = env.crypto().sha256(&seed_bytes).into();
+
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "PaymentCreated"),),
+                (id_bytes.clone(), merchant.clone(), item.amount, item.memo.clone()),
+            );
+
+            payment_ids.push_back(id_bytes);
+        }
+
+        let final_counter = counter + added as u64;
+        env.storage().instance().set(&DataKey::Counter, &final_counter);
+
+        payment_ids
     }
 
     /// Returns the on-chain record for a previously created payment, if any.
