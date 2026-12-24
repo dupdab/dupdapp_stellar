@@ -71,6 +71,16 @@ Topic: `("REGISTRY", "merchant_updated")`
 | `merchant` | `Address`    | Updated merchant    |
 | `name`     | `String`     | New business name   |
 
+### `merchant_country_updated`
+
+Topic: `("REGISTRY", "merchant_country_updated")`
+
+| Field          | Soroban type | Description                                         |
+|----------------|--------------|-----------------------------------------------------|
+| `merchant_id`  | `Address`    | Merchant whose country changed                      |
+| `old_country`  | `String`     | Previous country (empty string if none was set)     |
+| `new_country`  | `String`     | New country                                         |
+
 ### `merchant_suspended`
 
 Topic: `("REGISTRY", "merchant_suspended")`

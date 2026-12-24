@@ -100,6 +100,7 @@ switching.
 - Rust with the `wasm32v1-none` target
 - [`stellar-cli`](https://developers.stellar.org/docs/tools/developer-tools) (for deployment)
 - `wasm-opt` (binaryen), for optimised release builds
+- `wasm-validate` (wabt toolkit), to validate the optimised WASM output
 
 ### Rust formatting
 
@@ -200,6 +201,7 @@ Grafana/Loki/Promtail configs under [`grafana/`](grafana/) and [`docker-compose.
 
 ## Docs
 
+- [Contributing guide](CONTRIBUTING.md) — branch naming, PR process, tests, and Rust style
 - [Mainnet deployment, recovery and on-call runbook](docs/deployment.md)
 - [Contract ABIs (JSON)](docs/abi/) — machine-readable call signatures for each contract
 - [Escrow upgrade procedure](docs/escrow_upgrade_procedure.md)
