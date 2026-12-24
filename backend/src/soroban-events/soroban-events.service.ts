@@ -49,6 +49,14 @@ interface DeploymentEvent {
   timestamp: string;
 }
 
+interface ReconciliationEvent {
+  event: 'ReconciliationPassed' | 'ReconciliationFailed';
+  run_id: number;
+  payments_checked: number | null;
+  discrepancies_found: number | null;
+  timestamp: number;
+}
+
 interface FeeConfigAuditEntry {
   event: 'FeeConfigUpdated';
   old_tiers: unknown;
@@ -56,26 +64,24 @@ interface FeeConfigAuditEntry {
   updated_by: string;
   updated_at: number;
 }
+}
 
 const INDEXER_STATE_ID = 'contract-events';
 const PAGE_SIZE = 100;
-const RBAC_EVENT_NAMES = new Set(['RoleAssigned', 'RoleRevoked']);
-const FEE_CONFIG_EVENT_TOPIC = 'config_updated';
-// `upgrade_applied` is emitted by payment_escrow when a scheduled WASM upgrade is applied.
-const UPGRADE_EVENT_NAMES = new Set(['ContractUpgraded', 'upgrade_applied']);
-interface RbacAuditEntry {
-  event: 'RoleAssigned' | 'RoleRevoked';
-  account: string;
-  role: string;
-  actor: string;
+interface ReconciliationEvent {
+  event: 'ReconciliationPassed' | 'ReconciliationFailed';
+  run_id: number;
+  payments_checked: number | null;
+  discrepancies_found: number | null;
   timestamp: number;
 }
 
-interface DeploymentEvent {
-  contract_name: string;
-  wasm_hash: string;
-  deployer: string;
-  timestamp: string;
+interface FeeConfigAuditEntry {
+  event: 'FeeConfigUpdated';
+  old_tiers: unknown;
+  new_tiers: unknown;
+  updated_by: string;
+  updated_at: number;
 }
 
 @Injectable()
@@ -449,6 +455,7 @@ export class SorobanEventsService {
 
       for (const event of result.events) {
         this.indexRbacAuditEvent(event);
+        this.indexReconciliationEvent(event);
         this.indexFeeConfigAuditEvent(event);
         await this.recordDeployment(event);
         await this.recordUpgrade(event);

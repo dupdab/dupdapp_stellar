@@ -212,10 +212,16 @@ impl BatchPaymentContract {
 
             let id_bytes = Self::derive_payment_id(&env, &merchant, counter + i as u64);
 
-            // Emit PaymentCreated event — one per batch entry.
+            // Emit PaymentCreated event — one per batch entry (issue #1778).
             env.events().publish(
                 (soroban_sdk::Symbol::new(&env, "PaymentCreated"),),
-                (id_bytes.clone(), merchant.clone(), item.amount, item.memo.clone()),
+                (
+                    id_bytes.clone(),
+                    merchant.clone(),
+                    item.amount,
+                    item.memo.clone(),
+                    item.customer.clone(),
+                ),
             );
 
             payment_ids.push_back(id_bytes);
