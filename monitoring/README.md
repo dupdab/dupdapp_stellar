@@ -28,6 +28,7 @@ is git-ignored.
 | `ALERT_WEBHOOK_URL` | no | Webhook URL that receives alert notifications (Slack, PagerDuty, etc.) |
 | `MONITORED_ENDPOINTS` | yes | Comma-separated list of URLs to monitor (e.g. `https://api.dupdub.example/health`) |
 | `CHECK_INTERVAL_SECONDS` | no | Poll interval for monitors (default `60`) |
+| `PROMTAIL_LOG_PATH` | no | Glob path Promtail scrapes for backend logs (default `/var/log/backend/*log`); set this when the log directory changes |
 
 ## Deploying the status page
 

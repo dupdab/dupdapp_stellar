@@ -23,6 +23,16 @@ Topic: `("SETTLEMENT_LEDGER", "settlement_recorded")`
 | `fiat_ref`     | `String`        | Bank / fiat-rail reference ID                    |
 | `fiat_currency`| `String`        | ISO 4217 fiat currency code (e.g. "NGN", "KES") |
 
+### `settlement_disputed`
+
+Topic: `("SETTLEMENT_LEDGER", "settlement_disputed")`
+
+| Field        | Soroban type | Description                                   |
+|--------------|--------------|-----------------------------------------------|
+| `payment_id` | `BytesN<32>` | Settlement flagged as disputed                |
+| `merchant`   | `Address`    | Merchant the settlement belongs to            |
+| `reason`     | `String`     | Why the settlement is disputed                |
+
 ---
 
 ## fee_calculator
@@ -60,6 +70,16 @@ Topic: `("REGISTRY", "merchant_updated")`
 |-----------|--------------|---------------------|
 | `merchant` | `Address`    | Updated merchant    |
 | `name`     | `String`     | New business name   |
+
+### `merchant_country_updated`
+
+Topic: `("REGISTRY", "merchant_country_updated")`
+
+| Field          | Soroban type | Description                                         |
+|----------------|--------------|-----------------------------------------------------|
+| `merchant_id`  | `Address`    | Merchant whose country changed                      |
+| `old_country`  | `String`     | Previous country (empty string if none was set)     |
+| `new_country`  | `String`     | New country                                         |
 
 ### `merchant_suspended`
 

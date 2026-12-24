@@ -7,7 +7,8 @@ The `admin_timelock` contract gates all privileged parameter changes across the 
 
 The mainnet admin keys used by `admin_timelock` and `multisig_admin` MUST be generated and
 stored according to the key ceremony procedure documented in
-[`docs/security/KEY_CEREMONY.md`](../../../docs/security/KEY_CEREMONY.md). That document is the
+[`docs/security/admin-key-ceremony.md`](../../../docs/security/admin-key-ceremony.md) and
+[`docs/security/key-management.md`](../../../docs/security/key-management.md). Those documents are the
 source of truth for:
 
 - Offline, airgapped key generation on dedicated hardware
