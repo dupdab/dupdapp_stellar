@@ -54,6 +54,100 @@ groups:
           severity: critical
           team: oncall
 
+      # Settlement failure rate > 5% sustained over 1h → on-call (warning)
+      - uid: settlement_failure_rate_1h
+        title: Settlement Failure Rate Elevated (> 5% over 1h)
+        condition: C
+        data:
+          - refId: A
+            queryType: ''
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: |
+                rate(settlement_failed_total[1h])
+                / (rate(settlement_failed_total[1h]) + rate(payment_settled_total[1h]) + 0.0001)
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            queryType: ''
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.05
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+              refId: C
+              type: classic_conditions
+        noDataState: NoData
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: Settlement failure rate exceeded 5% over the last hour
+          description: 'Settlement failures (1h): {{ $values.A.Value | humanizePercentage }} of total attempts'
+          runbook_url: https://wiki.cheesepay.xyz/runbooks/settlement-failures
+        labels:
+          severity: warning
+          team: oncall
+
+      # Settlement failure rate > 20% over 15m → page on-call (critical)
+      - uid: settlement_failure_rate_critical_15m
+        title: Settlement Failure Rate Critical (> 20% over 15m)
+        condition: C
+        data:
+          - refId: A
+            queryType: ''
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: |
+                rate(settlement_failed_total[15m])
+                / (rate(settlement_failed_total[15m]) + rate(payment_settled_total[15m]) + 0.0001)
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            queryType: ''
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.2
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+              refId: C
+              type: classic_conditions
+        noDataState: NoData
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: Settlement failure rate exceeded 20% over the last 15 minutes
+          description: 'Settlement failures (15m): {{ $values.A.Value | humanizePercentage }} of total attempts'
+          runbook_url: https://wiki.cheesepay.xyz/runbooks/settlement-failures
+        labels:
+          severity: critical
+          team: oncall
+
       # API 5xx error rate > 1% → alert team
       - uid: api_error_rate_high
         title: API 5xx Error Rate High (> 1%)
