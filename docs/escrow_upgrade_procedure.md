@@ -275,6 +275,98 @@ For contracts with **no self-upgrade** (`admin_auth`, `batch_payments`, `fee_cal
 - Always verify admin/authority continuity after rollback.
 - Preserve event history for auditability.
 
+## Rollback
+
+Use this section when an upgrade has failed or must be reverted. Rollback is a
+**forward** operation: the previous WASM is re-installed and re-applied through
+the same timelocked path. Never use `stellar contract deploy` to "roll back" an
+existing contract — it creates a new instance with empty storage.
+
+### 1) Retrieve the previous WASM hash from the deployment log
+
+The previous known-good WASM hash is recorded in the deployment log. Pick the
+entry for the last successful deploy of the contract you are reverting:
+
+- **CI deploy manifest** — the `deploy-manifest-<sha>` artifact uploaded by
+  `.github/workflows/deploy.yml` (retained 365 days). Download it and read the
+  hash for the contract:
+  ```bash
+  gh run download --name deploy-manifest-<sha> --dir manifest/
+  jq -r '.contracts.payment_escrow.wasm_sha256' manifest/deploy-manifest.json
+  ```
+- **Deployment event log** — `observability/deployment-event.json` emitted by
+  the "Emit deployment event" step, and the `::notice` line in the workflow run
+  log (`wasm_hash=...`). Both record the hash that was deployed.
+- **On-chain history** — if the log is unavailable, read the hash currently
+  installed on the contract and the hash from the last known-good ledger:
+  ```bash
+  stellar contract info --id <PAYMENT_ESCROW_CONTRACT_ID> --network <NETWORK>
+  ```
+  Cross-check the hash against the release tag's manifest before using it.
+
+Record the hash as `<PREVIOUS_WASM_HASH>` and confirm it matches the WASM you
+intend to restore.
+
+### 2) Redeploy the previous WASM
+
+1. **Re-install the previous WASM** (skip if the hash is still installed on the
+   network — installed WASMs are immutable and remain addressable by hash):
+   ```bash
+   cd dabdub_contracts
+   git checkout <PREVIOUS_RELEASE_TAG>
+   cargo build --target wasm32v1-none --release
+   stellar contract install \
+     --wasm target/wasm32v1-none/release/payment_escrow.wasm \
+     --source <ADMIN_SECRET> \
+     --network <NETWORK>
+   ```
+   The returned hash must equal `<PREVIOUS_WASM_HASH>`; if it does not, stop and
+   investigate the build before continuing.
+
+2. **Schedule the rollback upgrade** (starts the timelock):
+   ```bash
+   stellar contract invoke \
+     --id <PAYMENT_ESCROW_CONTRACT_ID> \
+     --source <ADMIN_SECRET> \
+     --network <NETWORK> \
+     -- \
+     schedule_upgrade \
+     --caller <ADMIN_ADDRESS> \
+     --new_wasm_hash <PREVIOUS_WASM_HASH>
+   ```
+   If a bad upgrade is still pending and not yet applied, cancel it instead:
+   ```bash
+   stellar contract invoke \
+     --id <PAYMENT_ESCROW_CONTRACT_ID> \
+     --source <ADMIN_SECRET> \
+     --network <NETWORK> \
+     -- \
+     cancel_upgrade \
+     --caller <ADMIN_ADDRESS>
+   ```
+
+3. **Wait for the timelock** (`get_pending_upgrade` reports `apply_ledger`,
+   ~17,280 ledgers), then **apply**:
+   ```bash
+   stellar contract invoke \
+     --id <PAYMENT_ESCROW_CONTRACT_ID> \
+     --source <ADMIN_SECRET> \
+     --network <NETWORK> \
+     -- \
+     apply_upgrade \
+     --caller <ADMIN_ADDRESS>
+   ```
+
+4. **Verify the rollback**: confirm the executable hash matches
+   `<PREVIOUS_WASM_HASH>` with `stellar contract info`, then re-run the
+   payment/storage invariant checks (`get_payment`, `get_balance`) and the
+   smoke tests. Note that `get_version` increments again — it counts upgrades,
+   not the code release identity.
+
+For contracts without self-upgrade, roll back by redeploying the previous WASM
+to a new instance and re-pointing callers, as described in
+[Rollback Notes Per Contract](#rollback-notes-per-contract).
+
 
 ## Test the Procedure End-to-End on Testnet
 
