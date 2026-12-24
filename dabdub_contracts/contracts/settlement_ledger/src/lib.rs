@@ -8,6 +8,18 @@ use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Addr
 const PAGE_SIZE: u32 = 20;
 /// Upper bound on `limit` for cursor-based merchant queries.
 const MAX_MERCHANT_QUERY_LIMIT: u32 = 100;
+/// Maximum settlements recorded per merchant.
+///
+/// Settlement IDs are stored in bounded pages of `PAGE_SIZE` (20 × 32-byte IDs,
+/// roughly 1 KB per persistent entry), so no single Soroban ledger entry grows
+/// with the merchant's history. The only per-merchant bound is therefore the
+/// `u32` counter in `DataKey::MerchantCount`, which is `u32::MAX`
+/// (4,294,967,295). `record_settlement_checked` rejects new settlements at that
+/// point instead of overflowing the counter.
+///
+/// Note: `DataKey::MerchantReversalIndex` is still a single unbounded Vec per
+/// merchant and is not covered by this limit.
+pub const MAX_MERCHANT_SETTLEMENTS: u32 = u32::MAX;
 /// Archived records have their TTL bumped to ~30 days once their remaining TTL
 /// drops below ~1 day (ledgers close roughly every 5 seconds).
 const ARCHIVE_TTL_THRESHOLD: u32 = 17_280;
@@ -68,6 +80,8 @@ pub struct MerchantSettlementsPage {
 pub enum Error {
     /// The settlement amount exceeds the escrow release amount.
     AmountMismatch = 1,
+    /// The merchant already has `MAX_MERCHANT_SETTLEMENTS` settlements recorded.
+    MerchantSettlementLimit = 2,
 }
 
 #[contracttype]
@@ -237,7 +251,9 @@ impl SettlementLedgerContract {
     /// is the amount the escrow released for it. Returns
     /// `Error::AmountMismatch` unless `amount <= escrow_release_amount`
     /// (and the release amount is positive); otherwise it records the
-    /// settlement exactly like `record_settlement`.
+    /// settlement exactly like `record_settlement`. Returns
+    /// `Error::MerchantSettlementLimit` instead of recording when the merchant
+    /// already has `MAX_MERCHANT_SETTLEMENTS` settlements.
     ///
     /// Scope note: no payment_escrow contract exists in this workspace, so the
     /// release amount is supplied by the caller (the authorized backend)
@@ -261,6 +277,19 @@ impl SettlementLedgerContract {
 
         if escrow_release_amount <= 0 || amount > escrow_release_amount {
             return Err(Error::AmountMismatch);
+        }
+
+        // Replays of an existing payment_id return the stored record and do not
+        // consume a slot, so the limit only applies to genuinely new settlements.
+        if Self::load_record(&env, &payment_id).is_none() {
+            let count: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::MerchantCount(merchant.clone()))
+                .unwrap_or(0);
+            if count >= MAX_MERCHANT_SETTLEMENTS {
+                return Err(Error::MerchantSettlementLimit);
+            }
         }
 
         Ok(Self::record_settlement(

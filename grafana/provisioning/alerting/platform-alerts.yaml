@@ -191,6 +191,57 @@ groups:
           severity: warning
           team: platform
 
+  # Contract upgrade applied (any contract, any network) → page on-call and email admins.
+  # Uses a 10s evaluation interval so the alert fires within ~60s of the upgrade being indexed.
+  - orgId: 1
+    name: CheesePay Contract Upgrade Alerts
+    folder: CheesePay
+    interval: 10s
+    rules:
+      - uid: contract_upgrade_detected
+        title: Contract Upgrade Applied
+        condition: C
+        data:
+          - refId: A
+            queryType: ''
+            relativeTimeRange:
+              from: 120
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: increase(contract_upgrades_total[2m])
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            queryType: ''
+            relativeTimeRange:
+              from: 120
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+              refId: C
+              type: classic_conditions
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: Smart contract upgrade applied
+          description: 'Upgrade events detected in the last 2 minutes: {{ $values.A.Value }}. Verify the upgrade was authorized (check the timelock queue and the deployment tx).'
+          runbook_url: https://wiki.cheesepay.xyz/runbooks/contract-upgrade
+        labels:
+          severity: critical
+          team: oncall
+
 contactPoints:
   - orgId: 1
     name: CheesePay Slack
