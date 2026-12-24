@@ -2,7 +2,9 @@
 
 extern crate std;
 
-use crate::{AssetType, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus};
+use crate::{
+    AssetType, DisputeReason, PaymentEscrowContract, PaymentEscrowContractClient, PaymentStatus,
+};
 use merchant_registry::{MerchantRegistryContract, MerchantRegistryContractClient};
 use proptest::prelude::*;
 use soroban_sdk::{
@@ -377,12 +379,11 @@ fn test_dispute_succeeds_after_contract_upgrade() {
 
     deposit_upgrade_test_payment(&client, &customer, &payment_id, &merchant);
     apply_test_upgrade(&env, &client, &admin);
-    let reason = String::from_str(&env, "dispute after contract upgrade");
-    client.dispute(&customer, &payment_id, &reason);
+    client.dispute(&customer, &payment_id, &DisputeReason::Fraud, &None);
 
     let payment = client.get_payment(&payment_id);
     assert_eq!(payment.status, PaymentStatus::Disputed);
-    assert_eq!(payment.dispute_reason, Some(reason));
+    assert_eq!(payment.dispute_reason, Some(DisputeReason::Fraud));
     assert_eq!(client.get_balance(&payment_id), 250_000_000);
 }
 
@@ -576,15 +577,13 @@ fn test_dispute_by_customer() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "service not delivered"),
+        &DisputeReason::NotDelivered,
+        &None,
     );
 
     let payment = client.get_payment(&payment_id);
     assert_eq!(payment.status, PaymentStatus::Disputed);
-    assert_eq!(
-        payment.dispute_reason,
-        Some(String::from_str(&env, "service not delivered"))
-    );
+    assert_eq!(payment.dispute_reason, Some(DisputeReason::NotDelivered));
 }
 
 #[test]
@@ -595,7 +594,7 @@ fn test_dispute_unauthorized_caller() {
 
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
     let err = client
-        .try_dispute(&random, &payment_id, &String::from_str(&env, "not allowed"))
+        .try_dispute(&random, &payment_id, &DisputeReason::Other, &None)
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::NotPaymentParticipant);
@@ -607,9 +606,9 @@ fn test_duplicate_dispute_rejected() {
     let payment_id = make_id(&env, 1);
 
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
-    client.dispute(&customer, &payment_id, &String::from_str(&env, "first"));
+    client.dispute(&customer, &payment_id, &DisputeReason::NotDelivered, &None);
     let err = client
-        .try_dispute(&merchant, &payment_id, &String::from_str(&env, "second"))
+        .try_dispute(&merchant, &payment_id, &DisputeReason::Other, &None)
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::DisputeOpen);
@@ -623,7 +622,7 @@ fn test_dispute_after_window_rejected() {
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
     env.ledger().set_sequence_number(111);
     let err = client
-        .try_dispute(&customer, &payment_id, &String::from_str(&env, "too late"))
+        .try_dispute(&customer, &payment_id, &DisputeReason::Other, &None)
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::DisputeWindowExpired);
@@ -635,7 +634,7 @@ fn test_release_blocked_while_disputed() {
     let payment_id = make_id(&env, 1);
 
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
-    client.dispute(&customer, &payment_id, &String::from_str(&env, "hold funds"));
+    client.dispute(&customer, &payment_id, &DisputeReason::Other, &None);
     let err = client.try_release(&admin, &payment_id).unwrap_err().unwrap();
     assert_eq!(err, ContractError::DisputeOpen);
 }
@@ -649,7 +648,8 @@ fn test_resolve_dispute_to_customer() {
     client.dispute(
         &merchant,
         &payment_id,
-        &String::from_str(&env, "chargeback"),
+        &DisputeReason::DoubleCharge,
+        &None,
     );
     client.resolve_dispute(&admin, &payment_id, &customer);
 
@@ -671,7 +671,8 @@ fn test_resolve_dispute_to_merchant() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "investigate"),
+        &DisputeReason::Other,
+        &None,
     );
     client.resolve_dispute(&admin, &payment_id, &merchant);
 
@@ -691,7 +692,7 @@ fn test_resolve_dispute_unauthorized() {
     let random = Address::generate(&env);
 
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
-    client.dispute(&customer, &payment_id, &String::from_str(&env, "investigate"));
+    client.dispute(&customer, &payment_id, &DisputeReason::Other, &None);
     let err = client
         .try_resolve_dispute(&random, &payment_id, &merchant)
         .unwrap_err()
@@ -706,7 +707,7 @@ fn test_resolve_dispute_invalid_winner() {
     let random = Address::generate(&env);
 
     deposit_default_ttl(&client, &customer, &payment_id, &merchant, 250_000_000i128);
-    client.dispute(&merchant, &payment_id, &String::from_str(&env, "investigate"));
+    client.dispute(&merchant, &payment_id, &DisputeReason::Other, &None);
     let err = client
         .try_resolve_dispute(&admin, &payment_id, &random)
         .unwrap_err()
@@ -993,7 +994,8 @@ fn test_dispute_after_partial_release_resolves_to_customer() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "unsatisfactory delivery"),
+        &DisputeReason::NotDelivered,
+        &None,
     );
 
     client.resolve_dispute(&admin, &payment_id, &customer);
@@ -1025,7 +1027,8 @@ fn test_dispute_after_partial_release_resolves_to_merchant() {
     client.dispute(
         &merchant,
         &payment_id,
-        &String::from_str(&env, "customer objection to chargeback"),
+        &DisputeReason::Other,
+        &None,
     );
 
     client.resolve_dispute(&admin, &payment_id, &merchant);
@@ -1052,7 +1055,8 @@ fn test_dispute_deadline_and_automatic_customer_refund() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "partial delivery"),
+        &DisputeReason::NotDelivered,
+        &None,
     );
 
     let payment = client.get_payment(&payment_id);
@@ -1087,7 +1091,8 @@ fn test_admin_can_resolve_dispute_before_deadline() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "admin review"),
+        &DisputeReason::Other,
+        &None,
     );
 
     let payment = client.get_payment(&payment_id);
@@ -1106,7 +1111,8 @@ fn test_admin_cannot_resolve_dispute_after_deadline() {
     client.dispute(
         &customer,
         &payment_id,
-        &String::from_str(&env, "resolution timeout"),
+        &DisputeReason::Other,
+        &None,
     );
 
     let deadline = client.get_payment(&payment_id).dispute_resolution_deadline;
