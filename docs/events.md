@@ -23,6 +23,16 @@ Topic: `("SETTLEMENT_LEDGER", "settlement_recorded")`
 | `fiat_ref`     | `String`        | Bank / fiat-rail reference ID                    |
 | `fiat_currency`| `String`        | ISO 4217 fiat currency code (e.g. "NGN", "KES") |
 
+### `settlement_disputed`
+
+Topic: `("SETTLEMENT_LEDGER", "settlement_disputed")`
+
+| Field        | Soroban type | Description                                   |
+|--------------|--------------|-----------------------------------------------|
+| `payment_id` | `BytesN<32>` | Settlement flagged as disputed                |
+| `merchant`   | `Address`    | Merchant the settlement belongs to            |
+| `reason`     | `String`     | Why the settlement is disputed                |
+
 ---
 
 ## fee_calculator

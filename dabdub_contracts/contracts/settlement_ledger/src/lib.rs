@@ -3,7 +3,54 @@
 mod test;
 
 use fee_calculator::FeeCalculatorContractClient;
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contractclient, contracterror, contractimpl, contracttype, vec, Address, BytesN, Env,
+    String, Vec,
+};
+
+/// Minimal cross-contract view of the payment_escrow contract used to verify
+/// that a settlement refers to a real, released escrow payment.
+#[contractclient(name = "PaymentEscrowClient")]
+#[allow(dead_code)]
+trait PaymentEscrow {
+    fn get_payment(env: Env, payment_id: BytesN<32>) -> EscrowPayment;
+}
+
+/// Mirror of the payment_escrow `PaymentEscrow` record (only the fields the
+/// settlement ledger needs). Field order must match the escrow contract's
+/// `PaymentEscrow` struct so the XDR encoding round-trips.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EscrowPayment {
+    pub payment_id: BytesN<32>,
+    pub amount: i128,
+    pub released_amount: i128,
+    pub disputed_amount: i128,
+    pub merchant: Address,
+    pub customer: Address,
+    pub status: EscrowPaymentStatus,
+    pub expiry: u32,
+    pub dispute_window_end: u32,
+    pub dispute_resolution_deadline: u32,
+    pub dispute_reason: Option<String>,
+    pub asset_type: EscrowAssetType,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowPaymentStatus {
+    Pending,
+    Disputed,
+    Released,
+    Expired,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowAssetType {
+    Xlm,
+    Usdc,
+}
 
 const PAGE_SIZE: u32 = 20;
 /// Upper bound on `limit` for cursor-based merchant queries.
@@ -36,9 +83,14 @@ pub struct SettlementRecord {
     pub amount: i128,   // gross amount paid
     pub fee: i128,      // platform fee deducted
     pub net: i128,      // amount remitted to merchant (amount - fee)
+    pub fee_rate_bps: u32, // fee rate applied, in basis points (1/10000)
     pub timestamp: u64, // Unix timestamp supplied by the caller (NestJS)
     pub fiat_ref: String, // bank / fiat-rail reference ID
     pub currency: String, // ISO 4217 currency code (e.g. "NGN")
+    /// Ledger sequence at which the settlement was recorded (ordering).
+    pub ledger_sequence: u32,
+    /// Wall-clock time of the recording ledger, Unix seconds (display).
+    pub ledger_timestamp: u64,
 }
 
 /// An append-only correction marker. The original settlement remains readable
@@ -64,6 +116,17 @@ pub struct SettlementReversal {
     pub reversed_at: u64,
 }
 
+/// An append-only dispute marker. A disputed settlement stays readable and
+/// auditable, but must be excluded from reconciliation until it is resolved.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SettlementDispute {
+    pub payment_id: BytesN<32>,
+    pub reason: String,
+    pub disputed_at: u64,
+    pub resolved: bool,
+}
+
 /// One page of a merchant's settlement IDs. `next_cursor` is `None` once the
 /// merchant's history is exhausted.
 #[contracttype]
@@ -82,12 +145,18 @@ pub enum Error {
     AmountMismatch = 1,
     /// The merchant already has `MAX_MERCHANT_SETTLEMENTS` settlements recorded.
     MerchantSettlementLimit = 2,
+    /// No escrow entry exists for the supplied payment_id.
+    PaymentNotFound = 3,
+    /// The escrow payment exists but is not in the Released state.
+    InvalidPaymentState = 4,
 }
 
 #[contracttype]
 enum DataKey {
     Admin,
     FeeCalculatorContract,
+    /// Address of the payment_escrow contract used for cross-checks.
+    PaymentEscrowContract,
     /// SettlementRecord keyed by payment_id
     Settlement(BytesN<32>),
     /// Legacy unbounded merchant index. New records use page-sized index
@@ -104,6 +173,8 @@ enum DataKey {
     Void(BytesN<32>),
     /// A reversal marker keyed by the original payment ID; never overwrites it.
     Reversal(BytesN<32>),
+    /// A dispute marker keyed by the payment ID; never overwrites the record.
+    Dispute(BytesN<32>),
     /// Vec<BytesN<32>> — ordered reversal IDs for a merchant.
     MerchantReversalIndex(Address),
     MerchantReversalCount(Address),
@@ -123,6 +194,7 @@ struct SettlementRecordedEvent {
     amount: i128,
     fee: i128,
     net: i128,
+    fee_rate_bps: u32,
     fiat_ref: String,
 }
 
@@ -131,6 +203,13 @@ struct SettlementReversedEvent {
     payment_id: BytesN<32>,
     merchant: Address,
     amount: i128,
+    reason: String,
+}
+
+#[contracttype]
+struct SettlementDisputedEvent {
+    payment_id: BytesN<32>,
+    merchant: Address,
     reason: String,
 }
 
@@ -153,6 +232,20 @@ impl SettlementLedgerContract {
         env.storage()
             .instance()
             .set(&DataKey::FeeCalculatorContract, &fee_calculator_contract);
+    }
+
+    /// Configures the payment_escrow contract used to validate settlements.
+    pub fn set_payment_escrow_contract(env: Env, caller: Address, escrow_contract: Address) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        env.storage()
+            .instance()
+            .set(&DataKey::PaymentEscrowContract, &escrow_contract);
+    }
+
+    /// Returns the configured payment_escrow contract, if any.
+    pub fn get_payment_escrow_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PaymentEscrowContract)
     }
 
     /// Transfers authority to write future immutable settlement records.
@@ -292,6 +385,23 @@ impl SettlementLedgerContract {
             }
         }
 
+        // Cross-check the payment against the payment_escrow contract: the
+        // payment must exist and must be in the Released state.
+        if let Some(escrow_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::PaymentEscrowContract)
+        {
+            let escrow = PaymentEscrowClient::new(&env, &escrow_addr);
+            let payment = match escrow.try_get_payment(&payment_id) {
+                Ok(Ok(payment)) => payment,
+                _ => return Err(Error::PaymentNotFound),
+            };
+            if payment.status != EscrowPaymentStatus::Released {
+                return Err(Error::InvalidPaymentState);
+            }
+        }
+
         Ok(Self::record_settlement(
             env,
             caller,
@@ -389,7 +499,7 @@ impl SettlementLedgerContract {
             .get(&DataKey::FeeCalculatorContract)
             .expect("fee calculator not configured");
         let fee_calculator = FeeCalculatorContractClient::new(&env, &fee_calculator_contract);
-        let (calculated_fee, calculated_net, _) = fee_calculator.calculate_fee(
+        let (calculated_fee, calculated_net, fee_rate_bps) = fee_calculator.calculate_fee(
             &env.current_contract_address(),
             &merchant,
             &amount,
@@ -400,21 +510,26 @@ impl SettlementLedgerContract {
         let key = DataKey::Settlement(payment_id.clone());
         assert!(!env.storage().persistent().has(&key), "settlement already recorded");
 
+        let ledger_sequence = env.ledger().sequence();
+        let ledger_timestamp = env.ledger().timestamp();
         let record = SettlementRecord {
             payment_id: payment_id.clone(),
             merchant: merchant.clone(),
             amount,
             fee,
             net,
+            fee_rate_bps,
             timestamp,
             fiat_ref: fiat_ref.clone(),
             currency,
+            ledger_sequence,
+            ledger_timestamp,
         };
 
         env.storage().persistent().set(&key, &record);
         env.storage()
             .persistent()
-            .set(&DataKey::RecordedLedger(payment_id.clone()), &env.ledger().sequence());
+            .set(&DataKey::RecordedLedger(payment_id.clone()), &ledger_sequence);
 
         // Append to one bounded page so recording a settlement never rewrites
         // the merchant's full historical index.
@@ -467,6 +582,7 @@ impl SettlementLedgerContract {
                 amount,
                 fee,
                 net,
+                fee_rate_bps,
                 fiat_ref,
             },
         );
@@ -502,6 +618,65 @@ impl SettlementLedgerContract {
     /// Returns the void marker for a settlement, if any.
     pub fn get_void(env: Env, payment_id: BytesN<32>) -> Option<SettlementVoid> {
         env.storage().persistent().get(&DataKey::Void(payment_id))
+    }
+
+    /// Admin-only. Marks a recorded settlement as disputed without mutating or
+    /// deleting the original record. A disputed settlement is blocked from
+    /// reconciliation until it is resolved, and a `settlement_disputed` event
+    /// is emitted.
+    pub fn flag_settlement_disputed(
+        env: Env,
+        caller: Address,
+        settlement_id: BytesN<32>,
+        reason: String,
+    ) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let record = Self::load_record(&env, &settlement_id).expect("settlement not found");
+        assert!(
+            !env.storage()
+                .persistent()
+                .has(&DataKey::Dispute(settlement_id.clone())),
+            "settlement already disputed"
+        );
+
+        let dispute = SettlementDispute {
+            payment_id: settlement_id.clone(),
+            reason: reason.clone(),
+            disputed_at: env.ledger().timestamp(),
+            resolved: false,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Dispute(settlement_id.clone()), &dispute);
+
+        env.events().publish(
+            ("SETTLEMENT_LEDGER", "settlement_disputed"),
+            SettlementDisputedEvent {
+                payment_id: settlement_id,
+                merchant: record.merchant,
+                reason,
+            },
+        );
+    }
+
+    /// Returns the dispute marker for a settlement, if any.
+    pub fn get_settlement_dispute(env: Env, payment_id: BytesN<32>) -> Option<SettlementDispute> {
+        env.storage().persistent().get(&DataKey::Dispute(payment_id))
+    }
+
+    /// True while a settlement is disputed and not yet resolved. Disputed
+    /// settlements must be excluded from reconciliation.
+    pub fn is_settlement_disputed(env: Env, payment_id: BytesN<32>) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, SettlementDispute>(&DataKey::Dispute(payment_id))
+        {
+            Some(dispute) => !dispute.resolved,
+            None => false,
+        }
     }
 
     /// Records an append-only reversal (chargeback) for a merchant. The
