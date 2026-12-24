@@ -504,6 +504,11 @@ on:
       # Regenerates the machine-readable ABI JSON under docs/abi/ from the
       # built wasm and fails when the committed files drift from the contract
       # source. Keeps the NestJS backend's ABI docs in sync with the Rust code.
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Verify contract ABI docs are up to date
         run: |
           make generate-abi
@@ -625,6 +630,39 @@ on:
               --network "$STELLAR_NETWORK" \
               -- __teardown || true
           done < testnet-contract-ids.txt
+
+  # Runs the full payment lifecycle integration test script (issue #1807).
+  # Fires on every push to main and on pull requests that touch contract
+  # source, so a broken integration flow fails CI instead of being caught
+  # only when someone runs `make integration-test` by hand.
+  integration-test:
+    name: Integration test script
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82.0"
+          targets: wasm32v1-none
+
+      - name: Install wasm-opt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binaryen
+
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # `make integration-test` depends on `build`, so the contracts are
+      # compiled before the script runs. The script exits non-zero on any
+      # failed assertion, which fails this job and therefore CI.
+      - name: Run integration test script
+        run: make integration-test
 
   # Reports per-contract WASM sizes on pull requests so size regressions are
   # visible during review instead of only at deploy time. Fails the PR when any

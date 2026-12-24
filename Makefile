@@ -33,7 +33,7 @@ WASM_SIZE_BUDGET_fee_distributor  ?= $(WASM_SIZE_LIMIT)
 WASM_SIZE_BUDGET_liquidity_router ?= $(WASM_SIZE_LIMIT)
 WASM_SIZE_BUDGET_registry         ?= $(WASM_SIZE_LIMIT)
 
-.PHONY: all help build build-optimised check-wasm-size wasm-size-report test integration-test verify-deployment lint lint-clippy lint-fmt lint-audit coverage coverage-check coverage-report \
+.PHONY: all help build build-optimised check-wasm-size wasm-size-report test integration-test verify-deployment lint lint-clippy lint-fmt lint-audit coverage coverage-check coverage-report generate-abi \
         $(addprefix build-,$(CONTRACTS)) $(addprefix test-,$(CONTRACTS)) $(addprefix coverage-,$(CONTRACTS)) \
         deploy-testnet reset-testnet local-testnet-start local-testnet-stop local-testnet-deploy \
         dev dev-down simnet-start simnet-stop simnet-deploy simnet-fund \
@@ -50,6 +50,7 @@ help:
 	@echo "  make test               Run all contract tests"
 	@echo "  make clean              Remove all build artifacts"
 	@echo "  make check-wasm-size    Enforce per-contract WASM size budgets"
+	@echo "  make generate-abi       Regenerate docs/abi/*.json from built WASMs"
 	@echo "  make coverage           Run per-contract coverage and enforce threshold"
 	@echo "  make help               Show this help message"
 	@echo "  make deploy-testnet     Build and deploy all contracts to Stellar testnet"
@@ -282,6 +283,12 @@ check-wasm-size: build-optimised
 		exit 1; \
 	fi; \
 	echo "All contracts within their WASM size budgets."
+
+# Regenerate the machine-readable ABI JSON under docs/abi/ from the built
+# contract WASMs. CI runs this and fails when the committed files drift from
+# the contract source.
+generate-abi: build
+	./scripts/generate-abi.sh
 
 lint-clippy:
 	cargo clippy --all-targets --all-features -- -D warnings
