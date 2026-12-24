@@ -52,6 +52,9 @@ pub enum EscrowAssetType {
     Usdc,
 }
 
+/// Contract version, bumped on any breaking upgrade. Dependants such as the
+/// reconciliation contract pin this value and refuse to run if it changes.
+const CONTRACT_VERSION: u32 = 1;
 const PAGE_SIZE: u32 = 20;
 /// Upper bound on `limit` for cursor-based merchant queries.
 const MAX_MERCHANT_QUERY_LIMIT: u32 = 100;
@@ -232,6 +235,11 @@ impl SettlementLedgerContract {
         env.storage()
             .instance()
             .set(&DataKey::FeeCalculatorContract, &fee_calculator_contract);
+    }
+
+    /// Returns the contract version.
+    pub fn get_version(_env: Env) -> u32 {
+        CONTRACT_VERSION
     }
 
     /// Configures the payment_escrow contract used to validate settlements.
