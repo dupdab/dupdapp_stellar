@@ -382,3 +382,75 @@ fn test_execute_rejected_after_contract_version_bump() {
     // The pending action must still be present.
     assert!(client.get_pending_action(&action_id).is_some());
 }
+
+#[test]
+fn test_executed_operation_storage_is_bounded() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 42);
+
+    client.queue_action(&admin, &action_id);
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+    client.execute_action(&admin, &action_id);
+
+    // Pending entry is gone and the executed marker carries a bounded TTL.
+    assert!(client.get_pending_action(&action_id).is_none());
+    assert!(client.is_operation_executed(&action_id));
+
+    env.as_contract(&client.address, || {
+        let key = crate::DataKey::Executed(action_id.clone());
+        let ttl = env.storage().persistent().get_ttl(&key);
+        assert!(ttl <= crate::EXECUTED_TTL_SECONDS);
+    });
+
+    // After the TTL elapses the marker is pruned, so storage does not grow
+    // indefinitely with executed operations.
+    env.ledger().with_mut(|li| {
+        li.timestamp += crate::EXECUTED_TTL_SECONDS + 1;
+        li.sequence_number += crate::EXECUTED_TTL_SECONDS as u32 + 1;
+    });
+    assert!(!client.is_operation_executed(&action_id));
+}
+
+#[test]
+fn test_pending_operations_capped_at_default_limit() {
+    let (env, admin, client) = setup_env();
+    assert_eq!(
+        client.get_max_pending_operations(),
+        DEFAULT_MAX_PENDING_OPERATIONS
+    );
+
+    for i in 0..DEFAULT_MAX_PENDING_OPERATIONS {
+        let action_id = make_id(&env, i as u8);
+        client.queue_action(&admin, &action_id);
+    }
+
+    // The next queued operation is rejected once the cap is reached.
+    let overflow_id = make_id(&env, 200);
+    let result = client.try_queue_action(&admin, &overflow_id);
+    assert_eq!(result, Err(Ok(Error::TooManyPendingOperations)));
+    assert!(client.get_pending_action(&overflow_id).is_none());
+
+    // Cancelling a pending operation frees a slot for a new one.
+    client.cancel_timelock(&admin, &make_id(&env, 0));
+    client.queue_action(&admin, &overflow_id);
+    assert!(client.get_pending_action(&overflow_id).is_some());
+}
+
+#[test]
+fn test_pending_operations_cap_is_configurable() {
+    let (env, admin, client) = setup_env();
+    client.set_max_pending_operations(&admin, &2);
+    assert_eq!(client.get_max_pending_operations(), 2);
+
+    client.queue_action(&admin, &make_id(&env, 1));
+    client.queue_action(&admin, &make_id(&env, 2));
+
+    let result = client.try_queue_action(&admin, &make_id(&env, 3));
+    assert_eq!(result, Err(Ok(Error::TooManyPendingOperations)));
+
+    // Batches are subject to the same cap.
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 30));
+    let batch_result = client.try_queue_batch(&admin, &make_id(&env, 4), &ops);
+    assert_eq!(batch_result, Err(Ok(Error::TooManyPendingOperations)));
+}

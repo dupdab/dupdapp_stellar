@@ -6,10 +6,12 @@ use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, Vec,
 };
 
+/// Errors surfaced by the RBAC contract.
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    Unauthorized = 1,
+    /// The account does not hold the role being revoked (#1787).
+    RoleNotFound = 1,
 }
 
 #[contracttype]
@@ -83,6 +85,11 @@ pub struct DeprecatedRoleUsedEvent {
 /// Maximum number of roles that may be assigned to a single account.
 /// Issue #1534: cap roles per account to prevent unbounded storage growth.
 pub const MAX_ROLES_PER_ACCOUNT: u32 = 10;
+
+/// Contract ABI version. Bumped on every WASM upgrade; consumers such as
+/// `payment_escrow` pin this value at initialization and refuse to operate
+/// once it changes (issue #1788).
+pub const VERSION: u32 = 1u32;
 
 #[contract]
 pub struct RbacAccessContract;
@@ -187,20 +194,15 @@ impl RbacAccessContract {
     /// least one other SuperAdmin remains — the `count <= 1` guard below
     /// prevents removing the last SuperAdmin regardless of whether the
     /// revocation is self-directed or not (#1480).
-    pub fn revoke_role(env: Env, caller: Address, account: Address) {
+    pub fn revoke_role(env: Env, caller: Address, account: Address) -> Result<(), Error> {
         caller.require_auth();
         Self::require_role(&env, &caller, Role::SuperAdmin);
 
         let key = DataKey::Role(account.clone());
-        if !env.storage().persistent().has(&key) {
-            panic!("role not assigned");
-        }
-
-        let role: Role = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .expect("role not assigned");
+        let role: Role = match env.storage().persistent().get(&key) {
+            Some(role) => role,
+            None => return Err(Error::RoleNotFound),
+        };
 
         if role == Role::SuperAdmin {
             let count: u32 = env
@@ -241,6 +243,13 @@ impl RbacAccessContract {
                 revoked_by: caller,
             },
         );
+
+        Ok(())
+    }
+
+    /// Current ABI version of this contract (issue #1788).
+    pub fn version(_env: Env) -> u32 {
+        VERSION
     }
 
     pub fn get_role(env: Env, account: Address) -> Option<Role> {

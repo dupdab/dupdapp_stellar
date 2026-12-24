@@ -65,6 +65,13 @@ pub enum AssetType {
     Usdc,
 }
 
+/// Thin client interface for the RBAC access contract (issue #1788).
+#[contractclient(name = "RbacAccessClient")]
+#[allow(dead_code)]
+trait RbacAccess {
+    fn version(env: Env) -> u32;
+}
+
 /// Thin client interface for the MerchantRegistry contract.
 #[contractclient(name = "MerchantRegistryClient")]
 #[allow(dead_code)]
@@ -178,6 +185,10 @@ pub enum DataKey {
     Reentrancy,
     MaxDisputeWindowLedgers,
     MaxTtlLedgers,
+    /// Address of the RBAC access contract (issue #1788).
+    RbacContract,
+    /// RBAC contract version pinned at initialization (issue #1788).
+    RbacVersion,
     /// Admin-configurable minimum deposit amount in stroops (issue #1835).
     MinDepositAmount,
     /// Admin-configurable dispute resolution window in ledgers (issue #1753).
