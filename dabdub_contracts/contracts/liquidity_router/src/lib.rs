@@ -268,7 +268,7 @@ impl LiquidityRouter {
         // Verify caller is the admin
         let stored_admin: Address = env
             .storage()
-            .persistent()
+            .instance()
             .get(&DataKey::Admin)
             .expect("admin not set");
         if admin != stored_admin {
