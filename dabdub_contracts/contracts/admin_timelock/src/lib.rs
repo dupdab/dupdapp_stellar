@@ -270,9 +270,13 @@ impl AdminTimelockContract {
 
     pub fn cancel_timelock(env: Env, caller: Address, action_id: BytesN<32>) {
         caller.require_auth();
+        Self::require_admin(&env, &caller);
         env.storage()
             .persistent()
             .remove(&DataKey::Pending(action_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Executor(action_id.clone()));
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_cancelled"),),
