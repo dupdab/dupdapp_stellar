@@ -35,6 +35,9 @@ when a batch is created and is not mutated afterwards.
 One `PaymentCreated` event is emitted per payment record, followed by a single
 `BatchCreated` summary event carrying the ordered `payment_ids` of the batch so
 the backend can track each payment's status individually (issue #1778).
+`BatchCreated` also includes `merchant`, the address that created the batch
+(use it to route the event to the correct merchant without a lookup), and
+`batch_size`, the number of payments.
 
 ## Admin operations
 
