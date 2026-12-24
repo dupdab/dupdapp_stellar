@@ -49,6 +49,7 @@ pub enum ContractError {
     InvalidEmergencyCooldown = 21,
     InvalidSignerCount = 22,
     DuplicateEmergencySigners = 23,
+    AmountMismatch = 24,
 }
 
 #[contracttype]
@@ -721,6 +722,14 @@ impl PaymentEscrowContract {
         Self::require_admin_or_payment_merchant(&env, &caller, &payment);
 
         Self::require_releasable(&env, &payment)?;
+
+        // The transfer amount is derived from the stored deposit, never from the
+        // caller. Reject any record where already-released funds exceed the
+        // deposit: `remaining_amount` saturates to 0 in that case, which would
+        // mark the payment Released while transferring nothing.
+        if payment.released_amount < 0 || payment.released_amount > payment.amount {
+            return Err(ContractError::AmountMismatch);
+        }
 
         let remaining = Self::remaining_amount(&payment);
         Self::require_large_action_authorization(&env, &caller, remaining);
