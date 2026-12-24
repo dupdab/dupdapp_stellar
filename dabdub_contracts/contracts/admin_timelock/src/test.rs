@@ -150,12 +150,38 @@ fn test_queue_action_emits_operation_queued_event() {
     let topic0: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
     assert_eq!(topic0, Symbol::new(&env, "op_queued"));
 
-    let (op_id, operation, proposer, execute_after): (BytesN<32>, BytesN<32>, Address, u64) =
-        data.try_into_val(&env).unwrap();
+    let (op_id, operation, proposer, execute_after, execute_after_timestamp): (
+        BytesN<32>,
+        BytesN<32>,
+        Address,
+        u64,
+        u64,
+    ) = data.try_into_val(&env).unwrap();
     assert_eq!(op_id, action_id);
     assert_eq!(operation, action_id);
     assert_eq!(proposer, admin);
     assert_eq!(execute_after, queued.execute_after);
+    assert_eq!(execute_after_timestamp, queued.execute_after);
+}
+
+#[test]
+fn test_queue_action_event_includes_execute_after_timestamp() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 10);
+    let now = env.ledger().timestamp();
+    let ledger = env.ledger().sequence();
+
+    client.queue_action(&admin, &action_id);
+
+    let events = env.events().all();
+    let (_, _, data) = events.last().expect("expected an event to be emitted");
+    let (_, _, _, _, execute_after_timestamp): (BytesN<32>, BytesN<32>, Address, u64, u64) =
+        data.try_into_val(&env).unwrap();
+    assert_eq!(execute_after_timestamp, now + DEFAULT_MIN_DELAY_SECONDS);
+
+    let pending = client.get_pending_action(&action_id).unwrap();
+    assert_eq!(pending.queued_timestamp, now);
+    assert_eq!(pending.queued_ledger, ledger);
 }
 
 #[test]
@@ -384,6 +410,61 @@ fn test_execute_rejected_after_contract_version_bump() {
 }
 
 #[test]
+fn test_execute_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let action_id = make_id(&env, 100);
+
+    client.queue_action(&admin, &action_id);
+    let pending = client.get_pending_action(&action_id).expect("should be pending");
+
+    // Tamper with the stored operation parameters after queueing.
+    let mut tampered = pending.clone();
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 200));
+    tampered.operations = ops;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(action_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_action(&admin, &action_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(client.get_pending_action(&action_id).is_some());
+}
+
+#[test]
+fn test_execute_batch_rejected_on_operation_hash_mismatch() {
+    let (env, admin, client) = setup_env();
+    let batch_id = make_id(&env, 101);
+
+    let mut ops: Vec<BytesN<32>> = Vec::new(&env);
+    ops.push_back(make_id(&env, 30));
+    ops.push_back(make_id(&env, 31));
+    client.queue_batch(&admin, &batch_id, &ops);
+
+    // Substitute a different operation in the stored batch.
+    let mut tampered = client.get_pending_action(&batch_id).expect("should be pending");
+    let mut swapped: Vec<BytesN<32>> = Vec::new(&env);
+    swapped.push_back(make_id(&env, 30));
+    swapped.push_back(make_id(&env, 99));
+    tampered.operations = swapped;
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::Pending(batch_id.clone()), &tampered);
+    });
+
+    env.ledger().with_mut(|li| li.timestamp += DEFAULT_MIN_DELAY_SECONDS + 1);
+
+    let result = client.try_execute_batch(&admin, &batch_id);
+    assert_eq!(result, Err(Ok(crate::Error::OperationMismatch)));
+    assert!(!client.is_operation_executed(&make_id(&env, 99)));
+}
+
+#[test]
 fn test_executed_operation_storage_is_bounded() {
     let (env, admin, client) = setup_env();
     let action_id = make_id(&env, 42);
@@ -453,4 +534,6 @@ fn test_pending_operations_cap_is_configurable() {
     ops.push_back(make_id(&env, 30));
     let batch_result = client.try_queue_batch(&admin, &make_id(&env, 4), &ops);
     assert_eq!(batch_result, Err(Ok(Error::TooManyPendingOperations)));
+}
+
 }

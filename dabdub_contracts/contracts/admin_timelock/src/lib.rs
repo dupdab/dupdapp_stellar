@@ -25,7 +25,8 @@ pub enum Error {
     Unauthorized = 2,
     OperationExpired = 3,
     ContractVersionMismatch = 4,
-    TooManyPendingOperations = 5,
+    OperationMismatch = 5,
+    TooManyPendingOperations = 6,
 }
 
 #[contracttype]
@@ -48,11 +49,18 @@ pub struct PendingAction {
     pub action_id: BytesN<32>,
     pub proposer: Address,
     pub execute_after: u64,
+    /// Ledger sequence at queue time (issue #1792).
+    pub queued_ledger: u32,
+    /// Unix timestamp (seconds) at queue time (issue #1792).
+    pub queued_timestamp: u64,
     pub expires_at: u64,
     pub operations: Vec<BytesN<32>>,
     /// Contract version at queue time — execution is rejected if this no
     /// longer matches the current contract version (issue #1483).
     pub contract_version: u32,
+    /// Hash of the operation parameters at queue time — execution is rejected
+    /// if the parameters no longer hash to this value (issue #1791).
+    pub operation_hash: BytesN<32>,
 }
 
 /// Value returned to the caller when an action or batch is queued.
@@ -157,18 +165,25 @@ impl AdminTimelockContract {
         Self::check_pending_capacity(&env)?;
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
+        let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
         Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
+        let operations: Vec<BytesN<32>> = Vec::new(&env);
+        let operation_hash = Self::hash_operation(&env, &action_id, &operations);
+
         let pending = PendingAction {
             action_id: action_id.clone(),
             proposer: proposer.clone(),
             execute_after,
+            queued_ledger,
+            queued_timestamp: now,
             expires_at,
-            operations: Vec::new(&env),
+            operations,
             contract_version: current_version,
+            operation_hash,
         };
         env.storage()
             .persistent()
@@ -177,7 +192,13 @@ impl AdminTimelockContract {
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
-            (action_id.clone(), action_id.clone(), proposer, execute_after),
+            (
+                action_id.clone(),
+                action_id.clone(),
+                proposer,
+                execute_after,
+                execute_after,
+            ),
         );
 
         Ok(QueuedAction {
@@ -199,18 +220,24 @@ impl AdminTimelockContract {
         Self::check_pending_capacity(&env)?;
         let min_delay = Self::get_min_delay(env.clone());
         let now = env.ledger().timestamp();
+        let queued_ledger = env.ledger().sequence();
         let execute_after = now + min_delay;
         Self::validate_execute_after(&env, now, execute_after);
         let expires_at = execute_after + MAX_EXECUTION_WINDOW_SECONDS;
         let current_version = Self::get_version(env.clone());
 
+        let operation_hash = Self::hash_operation(&env, &batch_id, &ops);
+
         let pending = PendingAction {
             action_id: batch_id.clone(),
             proposer: proposer.clone(),
             execute_after,
+            queued_ledger,
+            queued_timestamp: now,
             expires_at,
             operations: ops.clone(),
             contract_version: current_version,
+            operation_hash,
         };
         env.storage()
             .persistent()
@@ -219,7 +246,13 @@ impl AdminTimelockContract {
 
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "op_queued"),),
-            (batch_id.clone(), batch_id.clone(), proposer, execute_after),
+            (
+                batch_id.clone(),
+                batch_id.clone(),
+                proposer,
+                execute_after,
+                execute_after,
+            ),
         );
 
         Ok(QueuedAction {
@@ -241,6 +274,7 @@ impl AdminTimelockContract {
 
         Self::check_caller_authorized(&env, &caller, &pending, &action_id)?;
         Self::check_version(&env, &pending)?;
+        Self::check_operation_hash(&env, &pending)?;
 
         let now = env.ledger().timestamp();
         if now < pending.execute_after {
@@ -284,6 +318,7 @@ impl AdminTimelockContract {
 
         Self::check_caller_authorized(&env, &caller, &pending, &batch_id)?;
         Self::check_version(&env, &pending)?;
+        Self::check_operation_hash(&env, &pending)?;
 
         let now = env.ledger().timestamp();
         if now < pending.execute_after {
@@ -424,6 +459,28 @@ impl AdminTimelockContract {
         let current = Self::get_version(env.clone());
         if pending.contract_version != current {
             return Err(Error::ContractVersionMismatch);
+        }
+        Ok(())
+    }
+
+    /// Deterministic hash of the operation parameters (action id + operations).
+    fn hash_operation(
+        env: &Env,
+        action_id: &BytesN<32>,
+        operations: &Vec<BytesN<32>>,
+    ) -> BytesN<32> {
+        let mut buf = soroban_sdk::Bytes::new(env);
+        buf.extend_from_slice(&action_id.to_array());
+        for op in operations.iter() {
+            buf.extend_from_slice(&op.to_array());
+        }
+        env.crypto().sha256(&buf).into()
+    }
+
+    fn check_operation_hash(env: &Env, pending: &PendingAction) -> Result<(), Error> {
+        let expected = Self::hash_operation(env, &pending.action_id, &pending.operations);
+        if pending.operation_hash != expected {
+            return Err(Error::OperationMismatch);
         }
         Ok(())
     }
