@@ -12,3 +12,14 @@ updates:
       soroban-sdk:
         patterns:
           - "soroban-sdk"
+
+  # Keeps the pinned Rust toolchain in dabdub_contracts/rust-toolchain.toml
+  # up to date (issue #1805).
+  - package-ecosystem: "rust-toolchain"
+    directory: "/dabdub_contracts"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "rust"

@@ -97,12 +97,57 @@ fees. `…_MIN_FEE_BPS` configures the minimum rate used by `fee_calculator`.
 do not take Soroban constructor arguments. Deployment initializes them with
 follow-up calls; `batch_payments` additionally requires its amount limits.
 
+`merchant_registry` takes `--xlm_token` (the native XLM Stellar Asset Contract
+address, `XLM_TOKEN`) so it can read merchant XLM balances at registration.
+Registration requires the merchant's Stellar account to hold a native XLM
+balance strictly greater than 2 XLM (20,000,000 stroops); otherwise
+`register_merchant` fails with `Error::InsufficientXlmBalance`.
+
 ## Deploy order
 
+Contracts must be deployed in the order below. Each entry lists the contracts
+that must already exist before it can be deployed, because their addresses are
+passed to its constructor or to a follow-up initialization call.
+
+| # | Contract | Depends on |
+| --- | --- | --- |
+| 1 | `contract_registry` | — |
+| 2 | `liquidity_router` | — |
+| 3 | `payment_request` | — |
+| 4 | `batch_payments` | — |
+| 5 | `admin_auth` | — |
+| 6 | `admin_timelock` | — |
+| 7 | `merchant_registry` | — |
+| 8 | `reconciliation` | — |
+| 9 | `settlement_ledger` | — |
+| 10 | `slippage_protection` | — |
+| 11 | `rbac_access` | — |
+| 12 | `platform_stats` | — |
+| 13 | `stellar_confirmations` | — |
+| 14 | `multisig_admin` | — |
+| 15 | `fee_calculator` | `settlement_ledger` |
+| 16 | `fee_distributor` | — |
+| 17 | `payment_escrow` | `merchant_registry` |
+
+Dependency graph:
+
+```
+contract_registry ──► (registers every contract ID after deploy)
+liquidity_router ──► slippage_protection
+settlement_ledger ──► fee_calculator
+merchant_registry ──► payment_escrow
+stellar_confirmations ──► payment_escrow
+```
+
+`payment_escrow` takes the `merchant_registry` address as its `registry`
+constructor argument, so `merchant_registry` must be deployed first. Deploying
+`payment_escrow` before `merchant_registry` fails with a clear error naming the
+missing dependency. `scripts/deploy-testnet.sh` enforces this order and aborts
+before deploying anything out of sequence.
+
 The workflow/manual command deploys constructor-free contracts first, then
-admin-only ones, then multi-argument ones. `merchant_registry` is deployed
-before `payment_escrow` so the registry address is available to it. The manual
-command also registers the IDs in `contract_registry`.
+admin-only ones, then multi-argument ones. The manual command also registers
+the IDs in `contract_registry`.
 
 Contract IDs for every deployed contract are written to the job summary and
 exposed as job outputs named `<contract>_id`.
