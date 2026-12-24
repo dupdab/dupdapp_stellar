@@ -78,6 +78,20 @@ This endpoint returns 503 when PostgreSQL or Stellar Horizon is unreachable — 
 
 This is informational — if Horizon is down independently, it explains `/health/ready` failures.
 
+### Monitor 4 — Soroban RPC (`SOROBAN_RPC_URL`)
+
+> **Limitation:** UptimeRobot's HTTP(s) monitors send GET only. Soroban RPC health is a JSON-RPC `getHealth` POST, so this endpoint cannot be checked directly here. The authoritative RPC monitor is **Better Uptime → Monitor 4** (`better-uptime.md`), which sends the POST body. Use this monitor only if the backend exposes a GET route that proxies RPC health (for example `/health/rpc`, which returns 503 when `getHealth` fails). Add that route before creating this monitor.
+
+| Field | Value |
+|-------|-------|
+| Monitor Type | HTTP(s) |
+| Friendly Name | `Soroban RPC` |
+| URL | `https://api.cheesepay.xyz/health/rpc` (backend proxy for `$SOROBAN_RPC_URL`) |
+| Monitoring Interval | **1 minute** |
+| Monitor Timeout | 30 seconds |
+| Alert Contacts | CheesePay On-Call, CheesePay #alerts |
+| Alert When Down For | **3 checks** (down for > 2 minutes at 1-min polling) |
+
 ---
 
 ## 4. Status Page

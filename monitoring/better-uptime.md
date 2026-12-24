@@ -74,6 +74,29 @@ Sign up at https://betteruptime.com. The "Basic" plan supports 30-second check i
 | Confirmation Period | 1 check |
 | Escalation Policy | CheesePay Escalation (Slack only) |
 
+### Monitor 4 — Soroban RPC (`SOROBAN_RPC_URL`)
+
+Soroban RPC is JSON-RPC over POST, so this monitor must send a POST body. Without it, the check hits the wrong method and does not test the endpoint.
+
+| Field | Value |
+|-------|-------|
+| URL | `$SOROBAN_RPC_URL` (the production RPC endpoint; do not hardcode the testnet default from `backend/.env.example`) |
+| Name | `Soroban RPC` |
+| HTTP Method | **POST** |
+| Request Headers | `Content-Type: application/json` |
+| Request Body | `{"jsonrpc":"2.0","id":1,"method":"getHealth"}` |
+| Check Frequency | **30 seconds** |
+| Request Timeout | 10 seconds |
+| Expected Status Code | 200 |
+| Confirmation Period | **120 seconds** (alert once the endpoint has been failing for > 2 minutes) |
+| Regions | US East, EU West, Asia Pacific |
+| Escalation Policy | CheesePay Escalation |
+
+**Advanced → Response Validation:**
+- Check that response body contains `"status":"healthy"`
+
+Failure alert: "Soroban RPC unreachable for > 2 minutes". A `getHealth` call returning a JSON-RPC error or a non-`healthy` status also counts as down.
+
 ---
 
 ## 4. Slack Integration
