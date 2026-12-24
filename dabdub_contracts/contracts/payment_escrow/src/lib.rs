@@ -96,7 +96,9 @@ pub struct PaymentEscrow {
     pub asset_type: AssetType,
 }
 
-// Storage strategy (see docs/storage-strategy.md for full rationale):
+// Storage strategy (see docs/storage-strategy.md for full rationale; terms such
+// as instance/persistent/temporary storage, TTL and archival are defined in
+// docs/glossary.md):
 //
 // * Instance storage holds contract-wide configuration (admin, token addresses,
 //   registry, emergency signers, upgrade timelock, version, limits). It is

@@ -42,6 +42,8 @@
 //!
 //! ## TTL extension strategy
 //!
+//! (TTL, archival and restore are defined in `docs/glossary.md`.)
+//!
 //! * Instance TTL is extended on each state-changing admin call so the
 //!   contract instance and its `Admin`/`MerchantCount` entries stay live.
 //! * Persistent merchant and index entries should have their TTL extended
