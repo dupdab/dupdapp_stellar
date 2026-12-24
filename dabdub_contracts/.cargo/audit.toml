@@ -1,0 +1,13 @@
+# cargo-audit configuration for the dabdub_contracts workspace (issue #1800).
+#
+# CI runs `cargo audit --deny high`, so any HIGH or CRITICAL advisory fails the
+# build. Advisories that are known to be non-applicable may be listed below.
+# Every entry MUST carry a justification comment explaining why it does not
+# affect these contracts, and should be removed once the dependency is updated.
+
+[advisories]
+# Example (keep commented until an advisory actually needs ignoring):
+# ignore = [
+#   "RUSTSEC-0000-0000", # <crate> <version>: <why this does not apply here>
+# ]
+ignore = []
