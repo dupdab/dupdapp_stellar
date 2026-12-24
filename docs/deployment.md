@@ -216,6 +216,96 @@ contract pause. No working pause relayer is established by this runbook.
    resume decision and restore the off-chain controls gradually with canaries;
    there is no corresponding on-chain `unpause` call.
 
+## Multi-region deployment
+
+This repository ships a single-region setup: no multi-region configuration,
+failover automation or cross-region test exists here. The guidance below is a
+design baseline for teams running the backend in more than one region. Validate
+every step on staging before relying on it during an incident.
+
+The on-chain escrow and multisig contracts are already global: Stellar consensus
+replicates them everywhere, and their state cannot be pinned to a region. The
+multi-region problem is the off-chain backend's shared state.
+
+### Shared state inventory
+
+| State | Where it lives in this repo | Multi-region rule |
+| --- | --- | --- |
+| PostgreSQL | `DATABASE_URL` ([`backend/.env.example`](../backend/.env.example)); TypeORM in [`app.module.ts`](../backend/src/app.module.ts). Also holds raw Soroban events and the indexer paging cursor. | One writable primary. Other regions use read replicas only. |
+| Soroban RPC | `SOROBAN_RPC_URL` ([`soroban-events.service.ts`](../backend/src/soroban-events/soroban-events.service.ts)); the code falls back to the testnet URL when unset | Set explicitly per region. Never rely on the default. |
+| Redis / queue | Referenced only in [`monitoring/statuspage`](../monitoring/statuspage/README.md). The backend has no Redis client today. | Not authoritative. Decide per use before adding one. |
+
+### PostgreSQL replication
+
+- **Topology:** a single primary in the home region, with asynchronous streaming
+  replicas in other regions for reads. Multi-primary writes are out of scope
+  unless every table is proven conflict-free.
+- **Single indexer writer:** only one region runs the Soroban event indexer at a
+  time. Two active indexers can race on the paging cursor and duplicate events.
+  Gate the indexer on a database-level lock or an explicit active-region flag.
+- **RPO and RTO:** the recovery point equals replication lag at failure time.
+  Measure lag continuously, and alert on it. Recovery means promoting a replica
+  and then repointing the backend.
+- **After promotion:** confirm the cursor and the last persisted event against
+  RPC, and check that event ingestion is idempotent. Do not re-run an old cursor
+  against a new primary without this check.
+- **Backups:** each region's backups hold the same data residency obligations as
+  the primary (see below).
+
+### Redis: Cluster or Sentinel
+
+- **Sentinel** (one primary, replicas, automatic failover) is the default choice.
+  It keeps the operational model simple, and the dataset fits one node.
+- **Cluster** (hash-slot sharding) only makes sense when the dataset exceeds one
+  node's memory or write throughput. It adds multi-key limits and more failure
+  modes.
+- **Cross-region Redis is asynchronous.** A failover can lose the last writes.
+  Keep Redis regional and treat it as cache or queue. Any work it carries must be
+  idempotent and re-derivable from PostgreSQL or the chain.
+- Never store payment, balance or PII records only in Redis.
+
+### Soroban RPC endpoint selection
+
+- Use one RPC endpoint per region, chosen for its SLA, its event retention window
+  and its latency to that region. Self-hosted RPC is an option if you need full
+  control over retention.
+- **Check the retention window** before selecting an endpoint. Event paging
+  cursors older than the retention window cannot be resumed. Verify the window
+  with the provider and record it in the release record.
+- **Endpoints can differ in lag and retention.** Before failing over to another
+  endpoint, confirm that the cursor is still valid on it. Do not fail over in the
+  middle of a page without that check.
+- Poll `getHealth` from each region. Treat sustained unhealthy status as a
+  failover trigger, and alert on it.
+- Confirm the network passphrase matches the intended network
+  (`Public Global Stellar Network ; September 2015` on mainnet).
+
+### Data residency and contractual constraints
+
+- **No residency requirement is documented in this repository.** Confirm with
+  legal and contracts before choosing regions. Record the outcome in the release
+  record.
+- The backend stores personal data. The waitlist module implements a GDPR-style
+  deletion endpoint ([`waitlist.controller.ts`](../backend/src/waitlist/waitlist.controller.ts)).
+  Assume GDPR-style obligations apply to off-chain personal data until legal
+  confirms otherwise.
+- Every region that holds personal data is a storage location. That includes
+  replicas, backups, logs and any Redis instance that caches personal data.
+  Do not replicate personal data to a region that is not approved.
+- On-chain data is replicated across the Stellar network and cannot be confined
+  to a region. Residency rules apply only to off-chain data. Keep personal data
+  off-chain, and keep on-chain records free of personal data.
+- Deletion must reach every replica and backup, or the deletion record must say
+  when they expire.
+
+### Multi-region checklist
+
+- [ ] Name the home region, the standby region and the owner of each failover decision.
+- [ ] Confirm the data residency outcome with legal and record the approved regions.
+- [ ] Alert on replication lag, indexer lag, RPC health and Redis failover events.
+- [ ] Rehearse a PostgreSQL promotion and an RPC endpoint switch on staging, including cursor validation.
+- [ ] Verify that a deletion request reaches every approved region.
+
 ## Deployment contact roster
 
 No verified personal on-call contacts or pager service are published in this

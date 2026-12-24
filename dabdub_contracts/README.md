@@ -9,6 +9,24 @@ build verification is possible. The toolchain is pinned in
 [`rust-toolchain.toml`](./rust-toolchain.toml) and dependencies are locked via
 `Cargo.lock`; do not bump either without re-verifying the WASM hash.
 
+### Build configuration
+
+[`dabdub_contracts/.cargo/config.toml`](./.cargo/config.toml) standardises the
+build flags across developer machines and CI agents:
+
+- `[build] target = "wasm32v1-none"` — every `cargo build` in this directory
+  targets the Soroban WASM target by default, so no `--target` flag is needed.
+- `[profile.release]` — `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
+  `panic = "abort"`, `strip = true`, `incremental = false`,
+  `overflow-checks = true`, `debug = false`, `debug-assertions = false`,
+  `rpath = false`. These match the release profile used by
+  `make build-optimised`, which then runs `wasm-opt -Oz` over the output.
+- `[target.wasm32-unknown-unknown] rustflags` — deterministic codegen and
+  `--remap-path-prefix` so identical sources produce identical WASM hashes.
+
+Do not override these flags locally; if a change is required, update the
+config file so every machine and CI agent builds the same artifact.
+
 ### Verification procedure
 
 1. Ensure you are on the pinned toolchain (rustup installs it automatically
