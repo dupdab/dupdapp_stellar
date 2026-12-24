@@ -30,6 +30,9 @@ Each entry records:
 
 ### Added
 - `CHANGELOG.md` tracking contract version history (this file).
+- `docs/security/key-management.md` — admin Stellar keypair storage, hardware
+  wallet usage, offline signing, key ceremony, emergency rotation, and timelock
+  bypass guidance (#1821).
 - `dabdub_contracts/rust-toolchain.toml` pinning the Rust toolchain to 1.82.0;
   CI workflows use the pinned version and Dependabot bumps it (#1805).
 

@@ -92,7 +92,9 @@ All mutating entry points require the stored admin's authorisation, except
 The `Admin` address is a high-value mainnet key. It must never be generated on a
 networked machine. The full procedure for generating, storing, and recovering
 this key (and the `multisig_admin` keys) is documented in
-[`docs/security/key-ceremony.md`](../../../docs/security/key-ceremony.md).
+[`docs/security/admin-key-ceremony.md`](../../../docs/security/admin-key-ceremony.md), with
+storage and rotation guidance in
+[`docs/security/key-management.md`](../../../docs/security/key-management.md).
 
 In short:
 
@@ -119,4 +121,5 @@ In short:
 
 - [`admin_auth`](../admin_auth/README.md) — authorisation primitives used to gate admin-only entry points.
 - [`access_control`](../access_control/README.md) — role checks that scheduled operations may target.
-- [`docs/security/key-ceremony.md`](../../../docs/security/key-ceremony.md) — mainnet admin key ceremony and disaster recovery.
+- [`docs/security/admin-key-ceremony.md`](../../../docs/security/admin-key-ceremony.md) — mainnet admin key ceremony and disaster recovery.
+- [`docs/security/key-management.md`](../../../docs/security/key-management.md) — admin key storage, hardware wallet, offline signing, rotation, and timelock bypass guidance.
