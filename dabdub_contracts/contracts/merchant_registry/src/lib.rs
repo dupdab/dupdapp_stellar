@@ -33,8 +33,9 @@
 //! * `register_merchant`: 2 persistent writes (record + index slot) and
 //!   2 instance writes/reads (count). Cost is constant in the number of
 //!   merchants, because no prior entry is read or rewritten.
-//! * `merchants(page, page_size)`: reads only the `page_size` slots requested,
-//!   so cost is bounded by page size, not total merchants.
+//! * `get_merchants(offset, limit)`: reads only the `limit` slots requested
+//!   (capped at `MAX_PAGE_LIMIT`), so cost is bounded by page size, not total
+//!   merchants. `merchants(page, page_size)` is a thin wrapper over it.
 //! * Payment-path cost depends on the Escrow contract, which reads this
 //!   registry's `get_merchant`. One persistent read per payment, at the
 //!   current Stellar fee schedule. Exact fee figures should be taken from the
@@ -92,6 +93,12 @@ pub struct MerchantRecord {
     /// (e.g. a VIP or promotional arrangement), not that no fee was ever
     /// configured.
     pub fee_bps: u32,
+    /// Ledger sequence at which the merchant's public key was last rotated
+    /// (issue #1763). `0` means the key has never been rotated since
+    /// registration. Escrow contracts compare this against the ledger at
+    /// which a payment was authorized so that pending escrows authorized
+    /// under a superseded key are rejected after rotation.
+    pub key_updated_at_ledger: u32,
 }
 
 /// Rich merchant status query result.
@@ -117,6 +124,19 @@ pub struct MerchantStatusInfo {
     pub is_kyc_verified: bool,
     /// `true` only when registered, active, and KYC verified.
     pub is_approved: bool,
+}
+
+/// Maximum number of merchants returned by a single `get_merchants` call.
+const MAX_PAGE_LIMIT: u32 = 100;
+
+/// A page of registered merchants plus the total number of merchants.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MerchantPage {
+    /// Merchant addresses in the requested window, at most `MAX_PAGE_LIMIT`.
+    pub merchants: Vec<Address>,
+    /// Total number of registered merchants in the registry.
+    pub total: u32,
 }
 
 /// Default fee rate applied to newly registered merchants: 150 bps (1.5%).
@@ -241,9 +261,17 @@ struct MerchantTerminatedEvent {
 
 #[contracttype]
 struct MerchantUpdatedEvent {
+    merchant_id: Address,
+    updated_fields: Vec<String>,
+    updated_at: u64,
+}
+
+#[contracttype]
+struct MerchantKeyUpdatedEvent {
     merchant: Address,
-    old_name: String,
-    name: String,
+    old_public_key: Address,
+    new_public_key: Address,
+    key_updated_at_ledger: u32,
 }
 
 #[contracttype]
@@ -421,6 +449,7 @@ impl MerchantRegistryContract {
             status: MerchantStatus::Active,
             kyc_verified: false,
             fee_bps: DEFAULT_FEE_BPS,
+            key_updated_at_ledger: 0,
         };
         env.storage().persistent().set(&key, &record);
 
@@ -461,16 +490,55 @@ impl MerchantRegistryContract {
             .get(&key)
             .expect("Merchant not found");
 
-        let old_name = record.name.clone();
         record.name = name.clone();
         env.storage().persistent().set(&key, &record);
+
+        let mut updated_fields = Vec::new(&env);
+        updated_fields.push_back(String::from_str(&env, "name"));
 
         env.events().publish(
             ("REGISTRY", "merchant_updated"),
             MerchantUpdatedEvent {
+                merchant_id: merchant,
+                updated_fields,
+                updated_at: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    /// Rotate a merchant's public key (issue #1763). Callable by admin only.
+    ///
+    /// Records the ledger at which the rotation happened in
+    /// `key_updated_at_ledger` so that escrow contracts can reject pending
+    /// payments that were authorized under the superseded key.
+    pub fn update_merchant_public_key(
+        env: Env,
+        caller: Address,
+        merchant: Address,
+        new_public_key: Address,
+    ) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+
+        let key = DataKey::Merchant(merchant.clone());
+        let mut record: MerchantRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("Merchant not found");
+
+        let old_public_key = record.merchant.clone();
+        record.merchant = new_public_key.clone();
+        record.key_updated_at_ledger = env.ledger().sequence();
+        env.storage().persistent().set(&key, &record);
+
+        env.events().publish(
+            ("REGISTRY", "merchant_key_updated"),
+            MerchantKeyUpdatedEvent {
                 merchant,
-                old_name,
-                name,
+                old_public_key,
+                new_public_key,
+                key_updated_at_ledger: record.key_updated_at_ledger,
             },
         );
     }
@@ -690,9 +758,23 @@ impl MerchantRegistryContract {
     // Queries
     // ------------------------------------------------------------------
 
-    /// Fetch a single merchant record. Returns `None` if not registered.
-    pub fn get_merchant(env: Env, merchant: Address) -> Option<MerchantRecord> {
-        env.storage().persistent().get(&DataKey::Merchant(merchant))
+    /// Fetch a single merchant record. Returns `Error::NotFound` if not registered.
+    pub fn get_merchant(env: Env, merchant: Address) -> Result<MerchantRecord, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Merchant(merchant))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Ledger at which the merchant's public key was last rotated (issue #1763).
+    /// Returns `0` for merchants that have never rotated their key, and for
+    /// unregistered merchants.
+    pub fn get_key_updated_at_ledger(env: Env, merchant: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<DataKey, MerchantRecord>(&DataKey::Merchant(merchant))
+            .map(|record| record.key_updated_at_ledger)
+            .unwrap_or(0)
     }
 
     /// Return the current fee tier for a merchant.
@@ -793,19 +875,30 @@ impl MerchantRegistryContract {
     /// full index is never loaded, and no per-entry persistent record read is
     /// performed — each slot already holds the merchant's address.
     pub fn merchants(env: Env, page: u32, page_size: u32) -> Vec<Address> {
-        let mut result = Vec::new(&env);
-        if page_size == 0 {
-            return result;
-        }
+        Self::get_merchants(env, page, page_size).merchants
+    }
 
+    /// Paginated listing of registered merchants with the total count.
+    ///
+    /// `offset` is the zero-based index of the first merchant to return and
+    /// `limit` is capped at `MAX_PAGE_LIMIT` (100) so a single call can never
+    /// load an unbounded set. The returned page carries `total`, the number of
+    /// registered merchants, so callers can page without a second call.
+    pub fn get_merchants(env: Env, offset: u32, limit: u32) -> MerchantPage {
         let total: u32 = env
             .storage()
             .instance()
             .get(&DataKey::MerchantCount)
             .unwrap_or(0);
 
-        let start = page.min(total);
-        let end = start.saturating_add(page_size).min(total);
+        let capped = limit.min(MAX_PAGE_LIMIT);
+        let mut merchants = Vec::new(&env);
+        if capped == 0 {
+            return MerchantPage { merchants, total };
+        }
+
+        let start = offset.min(total);
+        let end = start.saturating_add(capped).min(total);
         let mut i = start;
         while i < end {
             if let Some(addr) = env
@@ -813,12 +906,12 @@ impl MerchantRegistryContract {
                 .persistent()
                 .get::<DataKey, Address>(&DataKey::MerchantAt(i))
             {
-                result.push_back(addr);
+                merchants.push_back(addr);
             }
             i += 1;
         }
 
-        result
+        MerchantPage { merchants, total }
     }
 
     // ------------------------------------------------------------------
