@@ -263,6 +263,23 @@ struct EmergencyDrainEvent {
     caller: Address,
 }
 
+/// Emitted when `drain_tokens` moves a token balance to the emergency treasury.
+#[contracttype]
+struct EmergencyTokenDrainEvent {
+    token_contract: Address,
+    recipient: Address,
+    amount: i128,
+    caller: Address,
+}
+
+/// Emitted when `drain_xlm` moves the native XLM balance to the emergency treasury.
+#[contracttype]
+struct EmergencyXlmDrainEvent {
+    recipient: Address,
+    amount: i128,
+    caller: Address,
+}
+
 #[contracttype]
 struct RegistryUpdatedEvent {
     previous: Option<Address>,
@@ -1605,30 +1622,85 @@ impl PaymentEscrowContract {
         if recipients.iter().all(|allowed| allowed != treasury) {
             return Err(ContractError::RecipientNotAllowed);
         }
+
+    /// Drain a single token contract's balance held by this escrow to
+    /// `recipient` (issue #1824). Requires its own multisig + timelock
+    /// authorization and emits a distinct `emergency_drain_tokens` event.
+    pub fn drain_tokens(
+        env: Env,
+        caller: Address,
+        signer_one: Address,
+        signer_two: Address,
+        token_contract: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<i128, ContractError> {
+        Self::authorize_emergency_drain(&env, &caller, &signer_one, &signer_two)?;
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
         let contract_address = env.current_contract_address();
-        let usdc_client = token::Client::new(&env, &usdc_token);
-        let xlm_client = token::Client::new(&env, &xlm_token);
-        let usdc_amount = usdc_client.balance(&contract_address);
-        let xlm_amount = xlm_client.balance(&contract_address);
-        if usdc_amount == 0 && xlm_amount == 0 {
+        let token_client = token::Client::new(&env, &token_contract);
+        let available = token_client.balance(&contract_address);
+        if available < amount {
             return Err(ContractError::NoFundsToDrain);
         }
 
-        if usdc_amount > 0 {
-            usdc_client.transfer(&contract_address, &treasury.clone(), &usdc_amount);
-        }
-        if xlm_amount > 0 {
-            xlm_client.transfer(&contract_address, &treasury, &xlm_amount);
-        }
-        let amount = usdc_amount
-            .checked_add(xlm_amount)
-            .expect("drained amount overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::EmergencyLastDrainLedger, &current_ledger);
+        token_client.transfer(&contract_address, &recipient, &amount);
+        env.storage().instance().set(
+            &DataKey::EmergencyLastDrainLedger,
+            &env.ledger().sequence(),
+        );
         env.events().publish(
-            ("ESCROW", "emergency_drain"),
-            EmergencyDrainEvent { amount, caller },
+            ("ESCROW", "emergency_drain_tokens"),
+            EmergencyTokenDrainEvent {
+                token_contract,
+                recipient,
+                amount,
+                caller,
+            },
+        );
+
+        Ok(amount)
+    }
+
+    /// Drain the native XLM balance held by this escrow to `recipient`
+    /// (issue #1824). Requires its own multisig + timelock authorization and
+    /// emits a distinct `emergency_drain_xlm` event.
+    pub fn drain_xlm(
+        env: Env,
+        caller: Address,
+        signer_one: Address,
+        signer_two: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<i128, ContractError> {
+        Self::authorize_emergency_drain(&env, &caller, &signer_one, &signer_two)?;
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let xlm_token: Address = env.storage().instance().get(&DataKey::XlmToken).unwrap();
+        let contract_address = env.current_contract_address();
+        let xlm_client = token::Client::new(&env, &xlm_token);
+        let available = xlm_client.balance(&contract_address);
+        if available < amount {
+            return Err(ContractError::NoFundsToDrain);
+        }
+
+        xlm_client.transfer(&contract_address, &recipient, &amount);
+        env.storage().instance().set(
+            &DataKey::EmergencyLastDrainLedger,
+            &env.ledger().sequence(),
+        );
+        env.events().publish(
+            ("ESCROW", "emergency_drain_xlm"),
+            EmergencyXlmDrainEvent {
+                recipient,
+                amount,
+                caller,
+            },
         );
 
         Ok(amount)
@@ -1762,6 +1834,52 @@ impl PaymentEscrowContract {
         token::Client::new(env, &token_addr)
             .try_transfer(&env.current_contract_address(), recipient, &amount)
             .map_err(|_| ContractError::TokenTransferFailed)?;
+        Ok(())
+    }
+
+    /// Shared multisig + timelock authorization for the split emergency drain
+    /// entry points (issue #1824). Each drain path calls this independently so
+    /// token and XLM drains are separately authorized.
+    fn authorize_emergency_drain(
+        env: &Env,
+        caller: &Address,
+        signer_one: &Address,
+        signer_two: &Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        if signer_one == signer_two {
+            return Err(ContractError::DuplicateEmergencySigners);
+        }
+        if caller != signer_one && caller != signer_two {
+            return Err(ContractError::NotEmergencySigner);
+        }
+        if signer_one != caller {
+            signer_one.require_auth();
+        }
+        if signer_two != caller && signer_two != signer_one {
+            signer_two.require_auth();
+        }
+
+        Self::require_emergency_signer(env, signer_one)?;
+        Self::require_emergency_signer(env, signer_two)?;
+
+        let current_ledger = env.ledger().sequence();
+        let last_drain_ledger: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EmergencyLastDrainLedger)
+            .unwrap_or(0);
+        let cooldown_ledgers: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EmergencyCooldownLedgers)
+            .unwrap();
+        if last_drain_ledger != 0
+            && current_ledger < last_drain_ledger.saturating_add(cooldown_ledgers)
+        {
+            return Err(ContractError::EmergencyDrainCooldownActive);
+        }
+
         Ok(())
     }
 
